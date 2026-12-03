@@ -24,6 +24,7 @@ import { Type } from '@sinclair/typebox';
 import { sql } from 'drizzle-orm';
 import Schema from '@openaddresses/batch-schema';
 import Err from '@openaddresses/batch-error';
+import { CoTParser } from '@tak-ps/node-cot';
 import Auth from '../../common/auth.js';
 import type ConfigStateless from '../config.js';
 
@@ -164,6 +165,61 @@ export function shapeOwner(isAdmin: boolean, email: string, requested: string | 
     return requested === undefined || requested === '' ? undefined : requested;
 }
 // </pure-helpers>
+
+/** A Replay v1 row: raw CoT, when it was recorded, and 'removed' for a deleted drawn feature. */
+type V1Row = { uid: string; recorded_at: string; cot_xml: string; kind?: string };
+
+type Converted = {
+    name: string;
+    start: string;
+    end: string;
+    tak: Array<{ id: string; properties: Record<string, unknown>; geometry: unknown }>;
+    removals: Array<{ uid: string; t: string }>;
+    skipped: number;
+};
+
+/** Most rows one conversion takes (a v1 file or stored recording). */
+const V1_MAX_ROWS = 200_000;
+
+/**
+ * Replay v1 rows to what the v2 player draws. Each CoT is placed at the time it was
+ * recorded (v1's playback clock) and keeps its own stale period. Unparseable rows are
+ * skipped and counted.
+ */
+export async function convertV1(name: string, input: V1Row[]): Promise<Converted> {
+    if (input.length > V1_MAX_ROWS) throw new Err(400, null, `A recording may have at most ${String(V1_MAX_ROWS)} rows`);
+    const out: Converted = { name, start: '', end: '', tak: [], removals: [], skipped: 0 };
+    let start = Infinity;
+    let end = -Infinity;
+    for (const row of input) {
+        const t = Date.parse(String(row.recorded_at));
+        if (Number.isNaN(t) || typeof row.uid !== 'string') { out.skipped++; continue; }
+        start = Math.min(start, t);
+        end = Math.max(end, t);
+        const at = new Date(t).toISOString();
+        if (row.kind === 'removed') {
+            out.removals.push({ uid: row.uid, t: at });
+            continue;
+        }
+        try {
+            const feat = await CoTParser.to_geojson(CoTParser.from_xml(String(row.cot_xml)));
+            const p: Record<string, unknown> = { ...(feat.properties as Record<string, unknown>) };
+            const cotTime = typeof p.time === 'string' ? Date.parse(p.time) : NaN;
+            const cotStale = typeof p.stale === 'string' ? Date.parse(p.stale) : NaN;
+            const staleMs = !Number.isNaN(cotTime) && !Number.isNaN(cotStale) && cotStale > cotTime ? cotStale - cotTime : 5 * 60_000;
+            p.time = at;
+            p.start = at;
+            p.stale = new Date(t + staleMs).toISOString();
+            out.tak.push({ id: row.uid, properties: p, geometry: feat.geometry });
+        } catch {
+            out.skipped++;
+        }
+    }
+    if (!Number.isFinite(start)) throw new Err(400, null, 'This recording is empty');
+    out.start = new Date(start).toISOString();
+    out.end = new Date(Math.max(end, start + 1000)).toISOString();
+    return out;
+}
 
 async function rows<T>(config: ConfigStateless, statement: ReturnType<typeof sql>): Promise<T[]> {
     return await config.pg.execute(statement) as unknown as T[];
@@ -344,6 +400,96 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                 changes,
                 next: more ? changes[changes.length - 1].id : undefined,
             });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    const Converted = Type.Object({
+        name: Type.String(),
+        start: Type.String(),
+        end: Type.String(),
+        tak: Type.Array(Type.Object({ id: Type.String(), properties: Type.Record(Type.String(), Type.Unknown()), geometry: Type.Unknown() })),
+        removals: Type.Array(Type.Object({ uid: Type.String(), t: Type.String() })),
+        skipped: Type.Integer(),
+    });
+
+    // Replay v1 recorded every channel's traffic into one recording, so its stored
+    // recordings are for administrators only.
+    await schema.get('/replay/v1/events', {
+        name: 'Replay v1 Recordings',
+        group: 'Replay',
+        description: 'Administrators: recordings stored by Replay v1 on this server (empty when there are none)',
+        res: Type.Object({
+            items: Type.Array(Type.Object({ id: Type.Integer(), name: Type.String(), started_at: Type.String(), ended_at: Type.Union([Type.String(), Type.Null()]), rows: Type.Integer() })),
+        }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            await Auth.as_user(config, req, { admin: true });
+            const exists = await rows<{ ok: boolean }>(config, sql`SELECT to_regclass('replay_events') IS NOT NULL AND to_regclass('replay_cot') IS NOT NULL AS ok`);
+            if (!exists[0]?.ok) {
+                res.json({ items: [] });
+                return;
+            }
+            const items = await rows<{ id: number; name: string; started_at: string; ended_at: string | null; rows: number }>(config, sql`
+                SELECT e.id, e.name, e.started_at::text AS started_at, e.ended_at::text AS ended_at,
+                       (SELECT count(*)::int FROM replay_cot c WHERE c.event = e.id) AS rows
+                FROM replay_events e ORDER BY e.started_at DESC
+            `);
+            res.json({ items });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.get('/replay/v1/events/:id', {
+        name: 'Replay v1 Recording',
+        group: 'Replay',
+        description: 'Administrators: one Replay v1 recording, converted for the v2 player',
+        params: Type.Object({ id: Type.Integer() }),
+        res: Converted,
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            await Auth.as_user(config, req, { admin: true });
+            const exists = await rows<{ ok: boolean }>(config, sql`SELECT to_regclass('replay_events') IS NOT NULL AND to_regclass('replay_cot') IS NOT NULL AS ok`);
+            if (!exists[0]?.ok) throw new Err(404, null, 'There are no Replay v1 recordings on this server');
+            const ev = await rows<{ name: string }>(config, sql`SELECT name FROM replay_events WHERE id = ${req.params.id}`);
+            if (!ev.length) throw new Err(404, null, 'Recording not found');
+            const data = await rows<V1Row>(config, sql`
+                SELECT uid, recorded_at::text AS recorded_at, cot_xml, kind
+                FROM replay_cot WHERE event = ${req.params.id} ORDER BY recorded_at, id
+                LIMIT ${V1_MAX_ROWS + 1}
+            `);
+            res.json(await convertV1(ev[0].name, data));
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    // A v1 export file opened in the browser: converted and returned, nothing stored.
+    // Whoever holds the file already has its contents.
+    await schema.post('/replay/v1/convert', {
+        name: 'Convert Replay v1 File',
+        group: 'Replay',
+        description: 'Convert a Replay v1 export file for the v2 player; nothing is stored',
+        body: Type.Object({
+            format: Type.Literal('cloudtak-replay-export-v1'),
+            event: Type.Object({ name: Type.String() }, { additionalProperties: true }),
+            cots: Type.Array(Type.Object({
+                uid: Type.String(),
+                recorded_at: Type.String(),
+                cot_xml: Type.String(),
+                kind: Type.Optional(Type.String()),
+            }, { additionalProperties: true })),
+        }),
+        res: Converted,
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            await Auth.as_user(config, req);
+            res.json(await convertV1(req.body.event.name, req.body.cots));
         } catch (err) {
             Err.respond(err, res);
         }

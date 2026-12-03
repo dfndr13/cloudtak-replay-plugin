@@ -132,4 +132,60 @@ test('a permanent delete is recorded as purge, and the shape is gone from the st
     assert.ok(!later.initial.some((c) => c.feature_id === 'bravo-1'));
 });
 
+// --- Replay v1 recordings and files --------------------------------------------------
+
+const V1_COT = (uid: string, time: string, lon: number) =>
+    `<event version="2.0" uid="${uid}" type="a-f-G-U-C" how="m-g" time="${time}" start="${time}" stale="${new Date(Date.parse(time) + 120_000).toISOString()}">`
+    + `<point lat="38.5" lon="${String(lon)}" hae="400" ce="9999999" le="9999999"/><detail><contact callsign="Leader 1"/></detail></event>`;
+
+test('v1: no v1 tables -> empty list for an admin, 403-style refusal for a user', async () => {
+    const empty = await call('admin', '/api/replay/v1/events') as { items: unknown[] };
+    assert.deepEqual(empty.items, []);
+    await call('alpha', '/api/replay/v1/events', 'GET', undefined, 401);
+});
+
+test('v1: stored recordings are listed and converted for admins only', async () => {
+    const pg = flight.config?.pg;
+    assert.ok(pg, 'test database');
+    const { sql } = await import('drizzle-orm');
+    await pg.execute(sql`CREATE TABLE IF NOT EXISTS replay_events (id SERIAL PRIMARY KEY, name TEXT NOT NULL, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ, status TEXT NOT NULL DEFAULT 'recording', username TEXT NOT NULL)`);
+    await pg.execute(sql`CREATE TABLE IF NOT EXISTS replay_cot (id BIGSERIAL PRIMARY KEY, event INTEGER NOT NULL REFERENCES replay_events(id) ON DELETE CASCADE, connection INTEGER, source TEXT NOT NULL DEFAULT 'gateway', uid TEXT NOT NULL, cot_type TEXT, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), sha256 TEXT NOT NULL, cot_xml TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'cot')`);
+    const ev = await pg.execute(sql`INSERT INTO replay_events (name, started_at, ended_at, status, username) VALUES ('Exercise A', '2026-09-12T23:00:00Z', '2026-09-12T23:10:00Z', 'stopped', 'admin@example.com') RETURNING id`) as unknown as Array<{ id: number }>;
+    const id = ev[0].id;
+    await pg.execute(sql`INSERT INTO replay_cot (event, uid, cot_type, recorded_at, sha256, cot_xml, kind) VALUES
+        (${id}, 'unit-1', 'a-f-G-U-C', '2026-09-12T23:01:00Z', 'a', ${V1_COT('unit-1', '2026-09-12T23:01:00Z', -97)}, 'cot'),
+        (${id}, 'unit-1', 'a-f-G-U-C', '2026-09-12T23:02:00Z', 'b', ${V1_COT('unit-1', '2026-09-12T23:02:00Z', -96.99)}, 'cot'),
+        (${id}, 'bad-1', 'a-f-G', '2026-09-12T23:03:00Z', 'c', 'not xml', 'cot'),
+        (${id}, 'drawn-1', NULL, '2026-09-12T23:04:00Z', 'd', '', 'removed')`);
+
+    const list = await call('admin', '/api/replay/v1/events') as { items: Array<{ id: number; name: string; rows: number }> };
+    assert.deepEqual(list.items.map((e) => [e.name, e.rows]), [['Exercise A', 4]]);
+    await call('bravo', `/api/replay/v1/events/${String(id)}`, 'GET', undefined, 401);
+
+    const conv = await call('admin', `/api/replay/v1/events/${String(id)}`) as { name: string; start: string; end: string; tak: Array<{ id: string; properties: Record<string, unknown>; geometry: { coordinates: number[] } }>; removals: Array<{ uid: string }>; skipped: number };
+    assert.equal(conv.name, 'Exercise A');
+    assert.equal(conv.tak.length, 2);
+    assert.equal(conv.skipped, 1);
+    assert.deepEqual(conv.removals.map((r) => r.uid), ['drawn-1']);
+    assert.equal(conv.tak[0].properties.callsign, 'Leader 1');
+    assert.equal(conv.tak[0].properties.time, '2026-09-12T23:01:00.000Z');
+    assert.equal(Date.parse(String(conv.tak[0].properties.stale)) - Date.parse(String(conv.tak[0].properties.time)), 120_000);
+    assert.equal(conv.start, '2026-09-12T23:01:00.000Z');
+    assert.equal(conv.end, '2026-09-12T23:04:00.000Z');
+    await call('admin', '/api/replay/v1/events/999999', 'GET', undefined, 404);
+});
+
+test('v1: an export file is converted for any user, nothing stored', async () => {
+    const file = {
+        format: 'cloudtak-replay-export-v1',
+        event: { name: 'From a file', started_at: '2026-09-12T23:00:00Z' },
+        cots: [{ uid: 'unit-9', recorded_at: '2026-09-12T23:05:00Z', cot_xml: V1_COT('unit-9', '2026-09-12T23:05:00Z', -95), source: 'gateway', sha256: 'x' }],
+    };
+    const conv = await call('alpha', '/api/replay/v1/convert', 'POST', file) as { name: string; tak: unknown[] };
+    assert.equal(conv.name, 'From a file');
+    assert.equal(conv.tak.length, 1);
+    await call('alpha', '/api/replay/v1/convert', 'POST', { ...file, format: 'something-else' }, 400);
+    await call('alpha', '/api/replay/v1/convert', 'POST', { ...file, cots: [] }, 400);
+});
+
 flight.landing();

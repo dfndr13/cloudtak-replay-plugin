@@ -105,6 +105,54 @@
             >
                 Load replay
             </button>
+
+            <div
+                v-if='!state.loading'
+                class='border-top mt-3 pt-2'
+            >
+                <label class='btn btn-sm btn-outline-secondary w-100 mb-0'>
+                    {{ opening ? 'Opening...' : 'Open a Replay file' }}
+                    <input
+                        type='file'
+                        accept='.json,application/json'
+                        class='d-none'
+                        :disabled='opening'
+                        @change='onOpenFile'
+                    >
+                </label>
+                <div class='small text-muted mt-1'>
+                    A file downloaded from Replay (v2 or v1). It is only shown in this browser.
+                </div>
+            </div>
+
+            <div
+                v-if='!state.loading && status?.admin && v1Events.length'
+                class='border-top mt-3 pt-2'
+            >
+                <label class='form-label small mb-1'>Recordings from Replay v1 (administrators)</label>
+                <select
+                    v-model.number='v1Selected'
+                    class='form-select form-select-sm mb-1'
+                >
+                    <option
+                        v-for='e in v1Events'
+                        :key='e.id'
+                        :value='e.id'
+                    >
+                        {{ e.name }} ({{ new Date(e.started_at).toLocaleString() }}, {{ e.rows }} rows)
+                    </option>
+                </select>
+                <button
+                    class='btn btn-sm btn-outline-primary w-100'
+                    :disabled='!v1Selected || opening'
+                    @click='onOpenV1'
+                >
+                    Open
+                </button>
+                <div class='small text-muted mt-1'>
+                    v1 recorded every channel together, so only administrators can open these.
+                </div>
+            </div>
         </template>
 
         <template v-else>
@@ -160,6 +208,29 @@
                 Use the player at the bottom of the map. Replayed items have an amber ring and
                 are never saved to your features.
             </div>
+            <label class='form-label small mb-1'>Download what is loaded</label>
+            <div class='d-flex gap-2 mb-2'>
+                <select
+                    v-model='exportFormat'
+                    class='form-select form-select-sm'
+                >
+                    <option value='kml'>
+                        KML (Google Earth, ArcGIS, ATAK)
+                    </option>
+                    <option value='csv'>
+                        CSV (Excel, reports)
+                    </option>
+                    <option value='replay'>
+                        Replay file (open again later)
+                    </option>
+                </select>
+                <button
+                    class='btn btn-sm btn-outline-primary'
+                    @click='downloadAs(exportFormat)'
+                >
+                    Download
+                </button>
+            </div>
             <button
                 class='btn btn-sm btn-outline-danger w-100'
                 @click='stop'
@@ -193,7 +264,8 @@
 import { computed, onMounted, ref } from 'vue';
 import { std } from '../../../src/std.ts';
 import { CATEGORIES, type Category } from './timeline.ts';
-import { runtime, state, timeline, load, stop, redraw } from './store.ts';
+import { runtime, state, timeline, load, stop, redraw, show, downloadAs } from './store.ts';
+import { readFile, listV1, openV1, type V1Event } from './files.ts';
 import type { Bbox } from './loader.ts';
 
 type Status = { version: string; admin: boolean; shapes: { enabled: boolean; reason?: string }; retention_days: number };
@@ -214,6 +286,10 @@ const lengthMin = ref(60);
 const area = ref<'view' | 'all'>('view');
 const shapesFrom = ref<'' | 'user'>('');
 const shapesUser = ref('');
+const exportFormat = ref<'kml' | 'csv' | 'replay'>('kml');
+const opening = ref(false);
+const v1Events = ref<V1Event[]>([]);
+const v1Selected = ref<number | undefined>();
 
 /** datetime-local value (local time, no zone) for one hour ago. */
 function localValue(ms: number): string {
@@ -234,6 +310,10 @@ const windowLabel = computed(() => {
 onMounted(async () => {
     try {
         status.value = await std('/api/replay/status') as Status;
+        if (status.value.admin) {
+            v1Events.value = await listV1();
+            v1Selected.value = v1Events.value[0]?.id;
+        }
     } catch (err) {
         error.value = `Replay's server part is not answering: ${err instanceof Error ? err.message : String(err)}`;
     }
@@ -245,6 +325,43 @@ function viewBbox(): Bbox | undefined {
     const b = map.getBounds();
     const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
     return [clamp(b.getWest(), -180, 180), clamp(b.getSouth(), -90, 90), clamp(b.getEast(), -180, 180), clamp(b.getNorth(), -90, 90)];
+}
+
+function opened(skipped: number): string[] {
+    return skipped ? [`${String(skipped)} row(s) could not be read and were skipped.`] : [];
+}
+
+async function onOpenFile(ev: Event): Promise<void> {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    error.value = '';
+    opening.value = true;
+    try {
+        stop();
+        const { inputs, skipped } = await readFile(await file.text(), file.name.replace(/\.json$/i, ''));
+        show(inputs, opened(skipped));
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
+    } finally {
+        opening.value = false;
+    }
+}
+
+async function onOpenV1(): Promise<void> {
+    if (!v1Selected.value) return;
+    error.value = '';
+    opening.value = true;
+    try {
+        stop();
+        const { inputs, skipped } = await openV1(v1Selected.value);
+        show(inputs, opened(skipped));
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
+    } finally {
+        opening.value = false;
+    }
 }
 
 async function onLoad(): Promise<void> {

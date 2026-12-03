@@ -1,7 +1,7 @@
-// Run: npx tsx --test plugin/test/timeline.test.ts   (no CloudTAK needed)
+// Run: npx tsx --test test/timeline.test.ts   (no CloudTAK needed)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTimeline, frameAt, categorize, versionAt, windows, summary, CATEGORIES, type FeatureLike, type ShapeChange } from '../lib/timeline.ts';
+import { buildTimeline, frameAt, categorize, versionAt, windows, summary, CATEGORIES, type FeatureLike, type ShapeChange } from '../plugin/lib/timeline.ts';
 
 const T = Date.parse('2026-09-12T23:00:00Z');
 const iso = (offsetMs: number) => new Date(T + offsetMs).toISOString();

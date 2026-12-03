@@ -1,6 +1,9 @@
 {
   "name": "cloudtak-replay-plugin",
-  "version": "1.5.4",
+  "version": "2.0.0",
   "private": true,
-  "description": "CloudTAK Replay plugin. Carries the installed version for the TAK Portal CloudTAK Marketplace; nothing is installed from it (keep it equal to VERSION)."
+  "description": "CloudTAK Replay plugin (web part). Carries the installed version and minimum CloudTAK for the TAK Portal CloudTAK Marketplace (keep it equal to VERSION).",
+  "cloudtak": {
+    "minVersion": "14.4.0"
+  }
 }

@@ -1,9 +1,9 @@
-// Run: npx tsx --test plugin/test/export.test.ts   (no CloudTAK needed)
+// Run: npx tsx --test test/export.test.ts   (no CloudTAK needed)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTimeline, type FeatureLike, type ShapeChange } from '../lib/timeline.ts';
-import { buildCsv, buildKml, CSV_COLUMNS } from '../lib/export.ts';
-import { toV2File, readV2, fromConverted, fileBase, V2_FORMAT } from '../lib/format.ts';
+import { buildTimeline, type FeatureLike, type ShapeChange } from '../plugin/lib/timeline.ts';
+import { buildCsv, buildKml, CSV_COLUMNS } from '../plugin/lib/export.ts';
+import { toV2File, readV2, fromConverted, fileBase, V2_FORMAT } from '../plugin/lib/format.ts';
 
 const T = Date.parse('2026-09-12T23:00:00Z');
 const MIN = 60_000;

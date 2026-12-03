@@ -132,6 +132,21 @@ test('a permanent delete is recorded as purge, and the shape is gone from the st
     assert.ok(!later.initial.some((c) => c.feature_id === 'bravo-1'));
 });
 
+test('after an uninstall (no alive stamp for 7 days) the trigger records nothing', async () => {
+    const pg = flight.config?.pg;
+    assert.ok(pg, 'test database');
+    const { sql } = await import('drizzle-orm');
+    await pg.execute(sql`UPDATE replay_alive SET seen_at = now() - interval '8 days'`);
+    await put('alpha', polygon('alpha-gone', 'After Uninstall', -97.2));
+    let res = await shapes('alpha', {});
+    assert.ok(!res.changes.some((c) => c.feature_id === 'alpha-gone'), 'nothing recorded while stale');
+
+    await pg.execute(sql`UPDATE replay_alive SET seen_at = now()`);           // reinstalled / API restarted
+    await put('alpha', polygon('alpha-gone', 'After Reinstall', -97.2));
+    res = await shapes('alpha', {});
+    assert.ok(res.changes.some((c) => c.feature_id === 'alpha-gone' && c.properties?.callsign === 'After Reinstall'));
+});
+
 // --- Replay v1 recordings and files --------------------------------------------------
 
 const V1_COT = (uid: string, time: string, lon: number) =>

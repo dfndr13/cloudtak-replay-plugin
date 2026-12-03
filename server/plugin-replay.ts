@@ -41,6 +41,12 @@ const PAGE_LIMIT = 5000;
 const MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const CLEANUP_EVERY_MS = 6 * 60 * 60 * 1000;
 const CLEANUP_BATCH = 10000;
+/**
+ * The trigger records only while this route has stamped replay_alive within this many
+ * days (stamped at API start and every CLEANUP_EVERY_MS). After Replay is uninstalled
+ * the stamps stop, so recording stops by itself; a reinstall starts it again.
+ */
+const ALIVE_DAYS = 7;
 
 // <capture-sql>
 const SETUP_TABLES = [
@@ -61,7 +67,15 @@ const SETUP_TABLES = [
         key        TEXT PRIMARY KEY,
         int_value  INTEGER NOT NULL
     )`,
+    sql`CREATE TABLE IF NOT EXISTS replay_alive (
+        id       BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),
+        seen_at  TIMESTAMPTZ NOT NULL
+    )`,
 ];
+
+/** "Replay is still installed": the trigger checks this before recording. */
+const STAMP_ALIVE = sql`INSERT INTO replay_alive (id, seen_at) VALUES (true, now())
+    ON CONFLICT (id) DO UPDATE SET seen_at = EXCLUDED.seen_at`;
 
 // op: create | update | delete | restore | purge. An identical re-save (CloudTAK's outbox
 // retrying a request) changes nothing and is not recorded.
@@ -72,6 +86,11 @@ DECLARE
     v_op text;
 BEGIN
     BEGIN
+        -- Replay was uninstalled (no stamp for ${String(ALIVE_DAYS)} days): record nothing.
+        IF NOT EXISTS (SELECT 1 FROM replay_alive WHERE seen_at > now() - interval '${String(ALIVE_DAYS)} days') THEN
+            RETURN NULL;
+        END IF;
+
         IF TG_OP = 'INSERT' THEN
             v_op := CASE WHEN NEW.deleted THEN 'delete' ELSE 'create' END;
         ELSIF TG_OP = 'UPDATE' THEN
@@ -246,6 +265,7 @@ async function setupCapture(config: ConfigStateless): Promise<CaptureState> {
         // Two API processes may start at once: one sets up, the other waits.
         await config.pg.transaction(async (tx) => {
             await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('cloudtak-replay-v2-setup'))`);
+            await tx.execute(STAMP_ALIVE);
             await tx.execute(SETUP_FUNCTION);
             await tx.execute(SETUP_TRIGGER);
         });
@@ -300,6 +320,9 @@ export default async function router(schema: Schema, config: ConfigStateless) {
     if (!capture.enabled) console.error(`error - [replay] drawn-shape history is OFF: ${capture.reason ?? ''}`);
 
     const timer = setInterval(() => {
+        config.pg.execute(STAMP_ALIVE).catch((err: unknown) => {
+            console.error('error - [replay] alive stamp failed:', err instanceof Error ? err.message : String(err));
+        });
         cleanup(config).catch((err: unknown) => {
             console.error('error - [replay] cleanup failed:', err instanceof Error ? err.message : String(err));
         });

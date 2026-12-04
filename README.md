@@ -74,6 +74,10 @@ Open **Replay** from the CloudTAK menu.
    KMZ (Google Earth time slider, ArcGIS, ATAK), CSV (one row per update or
    removal, UTC and local time, metric and imperial units) or a Replay file to
    open again later, named after the replay (`1234 Elm Street Fire.kmz`).
+   In the KMZ, planes fly at their reported height; drones fly at their height
+   above their lowest point in the replay (their takeoff, if the replay covers
+   it) with a line down to the ground; ground units sit on the ground. Reports
+   without a position are left out.
 5. **Saved replays**: **Play**, **Download**, **Rename**, **Delete**.
 6. **Close replay** takes the replay off the map.
 
@@ -174,6 +178,10 @@ Minimum CloudTAK v14.4.0, no upper limit (was v13.109.3 through v14.0.1).
   all of the saver's channels (or with access to its Data Sync) can open it.
 - Files named after the replay: KMZ (as in v1), CSV and Replay file, also
   straight from a saved replay without playing it.
+- KMZ tracks in 3D: planes at their reported height, drones above their
+  takeoff point with a line to the ground, ground units on the ground; one
+  track per item, reports without a position left out (they made Google
+  Earth show nothing).
 - Records every archived feed, ADS-B included, with no setup on the server.
 - Plain CloudTAK plugin: playback from TAK Server's own history, so each user
   sees what their channels allow.

@@ -157,8 +157,17 @@ function coord(c: unknown): string {
     return `${String(a[0])},${String(a[1])}${z === null ? '' : ',' + String(z)}`;
 }
 
+/** True when every position in a geometry has a real longitude and latitude. */
+function validCoords(c: unknown): boolean {
+    if (!Array.isArray(c)) return false;
+    if (typeof c[0] === 'number' || c[0] === null) return known(c[0]) !== null && known(c[1]) !== null;
+    return c.length > 0 && c.every(validCoords);
+}
+
 function geometryXml(g: Geometry | null): string {
-    if (!g || !Array.isArray(g.coordinates)) return '';
+    // A report without a real position (blank or NaN) is left out: Google Earth refuses
+    // a file with "null" coordinates and then shows nothing at all.
+    if (!g || !Array.isArray(g.coordinates) || !validCoords(g.coordinates)) return '';
     if (g.type === 'Point') return `<Point><coordinates>${coord(g.coordinates)}</coordinates></Point>`;
     if (g.type === 'LineString') {
         return `<LineString><tessellate>1</tessellate><coordinates>${(g.coordinates as unknown[]).map(coord).join(' ')}</coordinates></LineString>`;
@@ -202,7 +211,8 @@ export function buildKml(tl: Timeline, name: string): string {
     const folders = new Map<string, string[]>(FOLDERS.map(([key]) => [key, []]));
 
     for (const list of byUid.values()) {
-        const versions = list.filter((s) => !s.removed && s.geometry);
+        // Reports without a real position are skipped (some devices send a few).
+        const versions = list.filter((s) => !s.removed && s.geometry && validCoords(s.geometry.coordinates));
         if (!versions.length) continue;
         const latest = versions[versions.length - 1];
         const folder = latest.drawn || latest.category === 'shapes' ? 'drawn' : latest.category;
@@ -212,12 +222,22 @@ export function buildKml(tl: Timeline, name: string): string {
         const tracked = !latest.drawn && latest.type.startsWith('a-') && versions.every((s) => s.geometry?.type === 'Point' && s.lat !== null);
 
         if (tracked && versions.length > 1) {
-            const altitudeMode = latest.category === 'aircraft' || latest.category === 'uas' ? 'absolute' : 'clampToGround';
+            // Planes fly at their reported height (fine at hundreds of feet and up).
+            // Drones fly close to the ground, where reported (ellipsoid) height and Google
+            // Earth's sea-level terrain differ by ~30 m and would bury them, so a drone is
+            // drawn at its height above its lowest point in the window (its takeoff when
+            // the window covers it), with a line down to the ground. Ground units: on the ground.
+            const drone = latest.category === 'uas' || /^a-[^-]+-A(-[^-]+)*-Q(-|$)/.test(latest.type);
+            const air = latest.category === 'aircraft' || latest.category === 'uas';
+            const heights = versions.map((s) => s.hae).filter((h): h is number => h !== null);
+            const base = drone && heights.length ? Math.min(...heights) : 0;
+            const altitudeMode = !air ? 'clampToGround' : drone ? 'relativeToGround' : 'absolute';
+            const z = (s: Sample): number => (s.hae === null ? 0 : Math.max(0, s.hae - base));
             folders.get(folder)?.push(
                 `<Placemark><name>${esc(latest.callsign)}</name>${describe(latest)}<styleUrl>#${style}</styleUrl>`
-                + `<gx:Track><altitudeMode>${altitudeMode}</altitudeMode>`
+                + `<gx:Track>${drone ? '<extrude>1</extrude>' : ''}<altitudeMode>${altitudeMode}</altitudeMode>`
                 + versions.map((s) => `<when>${new Date(s.time).toISOString()}</when>`).join('')
-                + versions.map((s) => `<gx:coord>${String(s.lon)} ${String(s.lat)} ${String(s.hae ?? 0)}</gx:coord>`).join('')
+                + versions.map((s) => `<gx:coord>${String(s.lon)} ${String(s.lat)} ${String(z(s))}</gx:coord>`).join('')
                 + '</gx:Track></Placemark>',
             );
             continue;

@@ -214,6 +214,8 @@ export async function saveCurrent(name: string): Promise<Recording> {
         mission: win.mission,
     });
     state.savedAs = rec.name;
+    // Downloads from the player use the saved name from now on.
+    if (inputs.value) inputs.value = { ...inputs.value, name: rec.name };
     return rec;
 }
 

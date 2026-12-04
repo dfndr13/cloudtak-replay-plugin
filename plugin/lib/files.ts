@@ -41,9 +41,9 @@ export async function openV1(id: number): Promise<{ inputs: ReplayInputs; skippe
     return fromConverted(await std(`/api/replay/v1/events/${String(id)}`) as Converted);
 }
 
-/** Save text as a file in the browser. */
-export function download(filename: string, text: string, type: string): void {
-    const url = URL.createObjectURL(new Blob([text], { type }));
+/** Save text or bytes as a file in the browser. */
+export function download(filename: string, content: string | Uint8Array, type: string): void {
+    const url = URL.createObjectURL(new Blob([content as BlobPart], { type }));
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;

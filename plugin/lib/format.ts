@@ -94,5 +94,7 @@ export function readV2(d: Record<string, unknown>, fallbackName: string): Replay
 
 /** A safe file name from a replay name. */
 export function fileBase(name: string): string {
-    return `replay-${name.replace(/[^A-Za-z0-9-]+/g, '_').replace(/^_+|_+$/g, '') || 'export'}`;
+    // Keep the recording's own name ("1234 Elm Street Fire"); only characters file systems refuse become "_".
+    const safe = name.replace(/[^A-Za-z0-9 ._,()#&'+-]+/g, '_').replace(/ {2,}/g, ' ').replace(/^[\s._]+|[\s._]+$/g, '');
+    return safe.slice(0, 100) || 'Replay';
 }

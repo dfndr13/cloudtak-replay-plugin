@@ -7,8 +7,10 @@ import type { PluginAPI } from '@tak-ps/cloudtak';
 import { buildTimeline, frameAt, summary, CATEGORIES, type Category, type Timeline } from './timeline.ts';
 import { loadWindow, type Bbox } from './loader.ts';
 import { ReplayLayers } from './layers.ts';
-import { buildCsv, buildKml } from './export.ts';
+import { std } from '../../../src/std.ts';
+import { buildCsv, buildKml, buildKmz } from './export.ts';
 import { toV2File, download, fileBase, type ReplayInputs } from './files.ts';
+import type { FeatureLike, ShapeChange } from './timeline.ts';
 
 export const SPEEDS = [1, 2, 5, 10, 30, 60, 120, 300];
 const TICK_MS = 250;
@@ -99,7 +101,7 @@ export function show(data: ReplayInputs, warnings: string[] = []): void {
     state.counts = summary(tl);
     state.chats = tl.chats;
     state.warning = warnings.join(' ');
-    state.message = tl.items.size ? '' : 'Nothing was recorded in this window and area.';
+    state.message = tl.items.size ? '' : 'No activity in this window and area. Replay can only show what TAK Server archives (see Replay\'s README).';
     if (!runtime.layers) runtime.layers = new ReplayLayers(api.map);
     state.active = true;
     seek(data.start);
@@ -125,7 +127,7 @@ export async function load(opts: { start: number; end: number; bbox?: Bbox; user
         }
         const warnings: string[] = [];
         if (res.truncated) warnings.push(`Stopped at ${res.tak.length.toLocaleString()} reports: pick a shorter window or a smaller area to see all of it.`);
-        if (res.shapesError) warnings.push(`Unshared drawn shapes could not be loaded (${res.shapesError}).`);
+        if (res.shapesError) warnings.push(`Features could not be loaded (${res.shapesError}).`);
         const f = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
         show({
             name: `${f(opts.start)} UTC`,
@@ -137,13 +139,13 @@ export async function load(opts: { start: number; end: number; bbox?: Bbox; user
     }
 }
 
-/** Download what is loaded: KML, CSV, or a Replay file to open again later. */
-export function downloadAs(format: 'kml' | 'csv' | 'replay'): void {
+/** Download what is loaded, named after it: KMZ, CSV, or a Replay file to open again later. */
+export function downloadAs(format: 'kmz' | 'csv' | 'replay'): void {
     const tl = timeline.value;
     const data = inputs.value;
     if (!tl || !data) return;
     const base = fileBase(data.name);
-    if (format === 'kml') download(`${base}.kml`, buildKml(tl, `Replay ${data.name}`), 'application/vnd.google-earth.kml+xml');
+    if (format === 'kmz') download(`${base}.kmz`, buildKmz(buildKml(tl, data.name)), 'application/vnd.google-earth.kmz');
     else if (format === 'csv') download(`${base}.csv`, buildCsv(tl), 'text/csv;charset=utf-8');
     else download(`${base}.json`, JSON.stringify(toV2File(data)), 'application/json');
 }
@@ -155,4 +157,95 @@ export function stop(): void {
     timeline.value = undefined;
     inputs.value = undefined;
     runtime.layers?.clear();
+}
+
+/** A saved recording as the server lists it. */
+export type Recording = {
+    id: number;
+    name: string;
+    owner: string;
+    created_at: string;
+    start: string;
+    end: string;
+    scope: 'channels' | 'mission';
+    mission_name: string | null;
+    area: boolean;
+    all_channels: boolean;
+    channels: string[];
+    status: 'recording' | 'ready' | 'failed';
+    done_until: string;
+    events: number;
+    bytes: number;
+    error: string | null;
+    expires_at: string;
+    can_change: boolean;
+};
+
+export async function listRecordings(): Promise<Recording[]> {
+    return (await std('/api/replay/recordings') as { items: Recording[] }).items;
+}
+
+export async function createRecording(body: {
+    name: string;
+    start: string;
+    end: string;
+    scope: 'channels' | 'mission';
+    mission?: { guid: string; name: string };
+    bbox?: string;
+}): Promise<Recording> {
+    return await std('/api/replay/recordings', { method: 'POST', body }) as Recording;
+}
+
+export async function renameRecording(id: number, name: string): Promise<Recording> {
+    return await std(`/api/replay/recordings/${String(id)}`, { method: 'PATCH', body: { name } }) as Recording;
+}
+
+export async function deleteRecording(id: number): Promise<void> {
+    await std(`/api/replay/recordings/${String(id)}`, { method: 'DELETE' });
+}
+
+type Part = { kind: string; tak?: FeatureLike[]; initial?: ShapeChange[]; changes?: ShapeChange[] };
+
+/** Open a saved recording: fetch its parts (one hour at a time) and draw it. */
+export async function openRecording(id: number): Promise<void> {
+    if (!runtime.api) throw new Error('Replay is not enabled');
+    stop();
+    state.loading = true;
+    state.cancel = false;
+    state.message = '';
+    state.warning = '';
+    try {
+        const list = await std(`/api/replay/recordings/${String(id)}/parts`) as {
+            recording: Recording;
+            parts: Array<{ seq: number; kind: string; events: number }>;
+        };
+        const rec = list.recording;
+        const tak: FeatureLike[] = [];
+        let shapeInitial: ShapeChange[] = [];
+        let shapeChanges: ShapeChange[] = [];
+        for (let i = 0; i < list.parts.length; i++) {
+            if (state.cancel) break;
+            state.progress = { done: i, total: list.parts.length, reports: tak.length };
+            const part = await std(`/api/replay/recordings/${String(id)}/parts/${String(list.parts[i].seq)}`) as Part;
+            if (part.kind === 'shapes') {
+                shapeInitial = part.initial ?? [];
+                shapeChanges = part.changes ?? [];
+            } else {
+                for (const f of part.tak ?? []) tak.push(f);
+            }
+        }
+        if (state.cancel) {
+            state.message = 'Opening cancelled';
+            return;
+        }
+        const start = Date.parse(rec.start);
+        // A recording still filling plays up to where it has been copied.
+        const end = rec.status === 'recording' ? Math.max(start + 1000, Date.parse(rec.done_until)) : Date.parse(rec.end);
+        const warnings: string[] = [];
+        if (rec.status === 'recording') warnings.push('This recording is still filling: it shows what has been copied so far.');
+        if (rec.status === 'failed') warnings.push(`This recording stopped early: ${rec.error ?? 'unknown error'}`);
+        show({ name: rec.name, start, end, tak, shapeInitial, shapeChanges, removals: [] }, warnings);
+    } finally {
+        state.loading = false;
+    }
 }

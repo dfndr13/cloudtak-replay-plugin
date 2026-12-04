@@ -13,19 +13,35 @@
  * No CloudTAK file is changed. Setup is safe to repeat and runs at every start, which
  * also puts the trigger back if a CloudTAK update ever rebuilds the table.
  *
- * Who sees what: shapes that were never shared are seen by the user who drew them and
+ * Who sees what: Features that were never shared are seen by the user who drew them and
  * by CloudTAK system administrators. (Shared and Data Sync shapes come from the TAK
  * Server, which applies the viewer's own channels.)
+ *
+ * Recordings: a user names a start and end time and what to record (everything their
+ * channels see, or one Data Sync). A background job copies that window from the TAK
+ * Server one hour at a time, with the recorder's own certificate, into
+ * replay_recording_part (compressed), so a recording stands on its own and finishes
+ * with the browser closed. An end time in the future keeps filling as time passes.
+ * Recordings are kept RECORDING_KEEP_DAYS after their end time.
+ *
+ * Who sees a recording: its recorder and CloudTAK administrators; a Data Sync recording
+ * everyone who can open that Data Sync; any other recording everyone who is in every
+ * channel the recorder was in (TAK Server does not say which channel each report came
+ * on, so a viewer must have them all). A recording made by a TAK administrator holds
+ * every channel, so only TAK administrators see it.
  *
  * One self-contained file on purpose: CloudTAK loads every file in
  * api/stateless/routes/ as a router, so helpers live in here.
  */
-import { Type } from '@sinclair/typebox';
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { Type, type Static } from '@sinclair/typebox';
 import { sql } from 'drizzle-orm';
 import Schema from '@openaddresses/batch-schema';
 import Err from '@openaddresses/batch-error';
 import { CoTParser } from '@tak-ps/node-cot';
 import Auth from '../../common/auth.js';
+import { authenticatedProfile } from '../../common/control/profile.js';
+import TAKServerControl from '../../common/control/takserver.js';
 import type ConfigStateless from '../config.js';
 
 const VERSION = '2.0.0';
@@ -47,6 +63,60 @@ const CLEANUP_BATCH = 10000;
  * the stamps stop, so recording stops by itself; a reinstall starts it again.
  */
 const ALIVE_DAYS = 7;
+
+/** Recordings are deleted this many days after their end time. */
+export const RECORDING_KEEP_DAYS = 14;
+/** Longest recording window. */
+export const MAX_RECORDING_MS = 7 * 24 * 60 * 60 * 1000;
+/** How far ahead a recording may start or end. */
+export const MAX_AHEAD_MS = 7 * 24 * 60 * 60 * 1000;
+/** One copy step: the TAK Server is asked for one hour at a time. */
+export const CHUNK_MS = 60 * 60 * 1000;
+/** Wait this long after the end of a step before copying it, so late reports are in. */
+export const SETTLE_MS = 2 * 60 * 1000;
+/** Recordings one user may have still filling at once. */
+const MAX_OPEN_RECORDINGS = 5;
+/** A step that keeps failing marks the recording failed after this many tries. */
+const MAX_FAILURES = 5;
+const RECORDER_EVERY_MS = 20 * 1000;
+/** Most copy steps one recorder run takes before letting others work. */
+const STEPS_PER_RUN = 12;
+const VIEWER_CACHE_MS = 60 * 1000;
+
+const SETUP_RECORDINGS = [
+    sql`CREATE TABLE IF NOT EXISTS replay_recording (
+        id             BIGSERIAL PRIMARY KEY,
+        name           TEXT        NOT NULL,
+        owner          TEXT        NOT NULL,
+        created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+        start_at       TIMESTAMPTZ NOT NULL,
+        end_at         TIMESTAMPTZ NOT NULL,
+        scope          TEXT        NOT NULL,
+        mission_guid   TEXT,
+        mission_name   TEXT,
+        bbox           JSONB,
+        channels       TEXT[]      NOT NULL DEFAULT '{}',
+        all_channels   BOOLEAN     NOT NULL DEFAULT false,
+        status         TEXT        NOT NULL DEFAULT 'recording',
+        done_until     TIMESTAMPTZ NOT NULL,
+        events         INTEGER     NOT NULL DEFAULT 0,
+        bytes          BIGINT      NOT NULL DEFAULT 0,
+        failures       INTEGER     NOT NULL DEFAULT 0,
+        error          TEXT,
+        claimed_until  TIMESTAMPTZ,
+        expires_at     TIMESTAMPTZ NOT NULL
+    )`,
+    sql`CREATE INDEX IF NOT EXISTS replay_recording_status ON replay_recording (status, done_until)`,
+    sql`CREATE TABLE IF NOT EXISTS replay_recording_part (
+        recording   BIGINT      NOT NULL REFERENCES replay_recording (id) ON DELETE CASCADE,
+        seq         INTEGER     NOT NULL,
+        kind        TEXT        NOT NULL,
+        part_start  TIMESTAMPTZ,
+        events      INTEGER     NOT NULL,
+        data        BYTEA       NOT NULL,
+        PRIMARY KEY (recording, seq)
+    )`,
+];
 
 // <capture-sql>
 const SETUP_TABLES = [
@@ -177,11 +247,92 @@ export function parseWindow(start: string, end: string): { start: Date; end: Dat
 export function shapeOwner(isAdmin: boolean, email: string, requested: string | undefined): string | undefined {
     if (!isAdmin) {
         if (requested !== undefined && requested !== '' && requested !== email) {
-            throw new Err(403, null, 'Only an administrator can replay another user\'s unshared shapes');
+            throw new Err(403, null, 'Only an administrator can replay another user\'s Features');
         }
         return email;
     }
     return requested === undefined || requested === '' ? undefined : requested;
+}
+
+export type RecordingScope = 'channels' | 'mission';
+
+/** Check a new recording's name and window; throws a 400 when it is unusable. */
+export function parseRecording(body: { name: string; start: string; end: string }, now: number): { name: string; start: Date; end: Date } {
+    // Control characters (new lines, tabs) become spaces.
+    const name = Array.from(body.name, (ch) => {
+        const code = ch.charCodeAt(0);
+        return code < 32 || code === 127 ? ' ' : ch;
+    }).join('').replace(/ {2,}/g, ' ').trim();
+    if (!name) throw new Err(400, null, 'Give the recording a name');
+    if (name.length > 120) throw new Err(400, null, 'The name may be at most 120 characters');
+    const start = new Date(body.start);
+    const end = new Date(body.end);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new Err(400, null, 'Start and end must be dates and times');
+    if (end.getTime() <= start.getTime()) throw new Err(400, null, 'The end must be after the start');
+    if (end.getTime() - start.getTime() > MAX_RECORDING_MS) throw new Err(400, null, 'A recording may be at most 7 days long');
+    if (end.getTime() > now + MAX_AHEAD_MS) throw new Err(400, null, 'A recording may end at most 7 days from now');
+    return { name, start, end };
+}
+
+/** The next hour to copy, or undefined when the recording is complete or the hour is not over yet. */
+export function nextStep(doneUntil: number, end: number, now: number): { start: number; end: number } | undefined {
+    if (doneUntil >= end) return undefined;
+    const stepEnd = Math.min(doneUntil + CHUNK_MS, end);
+    if (stepEnd > now - SETTLE_MS) return undefined;
+    return { start: doneUntil, end: stepEnd };
+}
+
+export function expiresAt(end: Date): Date {
+    return new Date(end.getTime() + RECORDING_KEEP_DAYS * 24 * 60 * 60 * 1000);
+}
+
+export type RecordingAccess = {
+    owner: string;
+    scope: string;
+    channels: string[];
+    all_channels: boolean;
+};
+
+export type Viewer = {
+    email: string;
+    cloudAdmin: boolean;
+    takAdmin: boolean;
+    channels: Set<string>;
+};
+
+/**
+ * Whether a viewer may open a recording. `missionOk` = the viewer can open the recording's
+ * Data Sync on the TAK Server (only asked for Data Sync recordings).
+ */
+export function canView(rec: RecordingAccess, viewer: Viewer, missionOk: boolean): boolean {
+    if (rec.owner === viewer.email || viewer.cloudAdmin) return true;
+    if (rec.scope === 'mission') return missionOk;
+    if (rec.all_channels) return viewer.takAdmin;
+    return rec.channels.every((c) => viewer.channels.has(c));
+}
+
+/** Only the recorder and CloudTAK administrators rename or delete a recording. */
+export function canChange(rec: { owner: string }, viewer: { email: string; cloudAdmin: boolean }): boolean {
+    return rec.owner === viewer.email || viewer.cloudAdmin;
+}
+
+/** Report uids that belong to a Data Sync: its contents now plus anything added or removed in the window. */
+export function missionUids(mission: { uids?: unknown[] }, changes: Array<{ contentUid?: string }>): Set<string> {
+    const out = new Set<string>();
+    for (const u of mission.uids ?? []) {
+        if (typeof u === 'string') out.add(u);
+        else if (u && typeof u === 'object' && typeof (u as { data?: unknown }).data === 'string') out.add((u as { data: string }).data);
+    }
+    for (const c of changes) if (typeof c.contentUid === 'string' && c.contentUid) out.add(c.contentUid);
+    return out;
+}
+
+/** A report's uid as the player reads it (feature id, else properties.id). */
+export function featureUid(f: { id?: unknown; properties?: Record<string, unknown> | null }): string | undefined {
+    if (typeof f.id === 'string' && f.id) return f.id;
+    if (typeof f.id === 'number') return String(f.id);
+    const p = f.properties?.id;
+    return typeof p === 'string' && p ? p : undefined;
 }
 // </pure-helpers>
 
@@ -302,6 +453,297 @@ async function cleanup(config: ConfigStateless): Promise<number> {
     return total;
 }
 
+type TakApi = Awaited<ReturnType<TAKServerControl['withAuth']>>;
+
+/** A TAK Server client that acts with this CloudTAK user's own certificate. */
+async function takAs(config: ConfigStateless, email: string): Promise<TakApi> {
+    const profile = await authenticatedProfile(config, email);
+    return await new TAKServerControl(config).withAuth(profile.auth);
+}
+
+/** The channels a TAK user is in, and whether the TAK Server treats them as an administrator. */
+async function takIdentity(api: TakApi): Promise<{ channels: string[]; takAdmin: boolean }> {
+    const groups = await api.Group.list({ useCache: true });
+    const channels = [...new Set(groups.data.map((g) => g.name))].sort();
+    let takAdmin = false;
+    try {
+        const res: unknown = await api.fetch(new URL('/Marti/api/util/isAdmin', api.url), { method: 'GET' });
+        takAdmin = res === true || res === 'true';
+    } catch {
+        takAdmin = false;
+    }
+    return { channels, takAdmin };
+}
+
+const viewerCache = new Map<string, { at: number; viewer: Viewer }>();
+const missionCache = new Map<string, { at: number; ok: boolean }>();
+
+async function viewerFor(config: ConfigStateless, email: string, cloudAdmin: boolean): Promise<Viewer> {
+    const hit = viewerCache.get(email);
+    if (hit && Date.now() - hit.at < VIEWER_CACHE_MS) return { ...hit.viewer, cloudAdmin };
+    let viewer: Viewer = { email, cloudAdmin, takAdmin: false, channels: new Set() };
+    try {
+        const id = await takIdentity(await takAs(config, email));
+        viewer = { email, cloudAdmin, takAdmin: id.takAdmin, channels: new Set(id.channels) };
+    } catch {
+        // No TAK certificate or TAK Server unreachable: only own recordings (and all, for CloudTAK admins).
+    }
+    viewerCache.set(email, { at: Date.now(), viewer });
+    return viewer;
+}
+
+/** Whether this user can open a Data Sync on the TAK Server (cached for a minute). */
+async function missionOk(config: ConfigStateless, email: string, guid: string): Promise<boolean> {
+    const key = `${email}|${guid}`;
+    const hit = missionCache.get(key);
+    if (hit && Date.now() - hit.at < VIEWER_CACHE_MS) return hit.ok;
+    let ok = false;
+    try {
+        await (await takAs(config, email)).Mission.get(guid, {});
+        ok = true;
+    } catch {
+        ok = false;
+    }
+    missionCache.set(key, { at: Date.now(), ok });
+    return ok;
+}
+
+type RecordingRow = {
+    id: number;
+    name: string;
+    owner: string;
+    created_at: string;
+    start_at: string;
+    end_at: string;
+    scope: string;
+    mission_guid: string | null;
+    mission_name: string | null;
+    bbox: [number, number, number, number] | null;
+    channels: string[];
+    all_channels: boolean;
+    status: string;
+    done_until: string;
+    events: number;
+    bytes: string;
+    failures: number;
+    error: string | null;
+    expires_at: string;
+};
+
+const RECORDING_COLS = sql`id::int AS id, name, owner, created_at::text AS created_at, start_at::text AS start_at,
+    end_at::text AS end_at, scope, mission_guid, mission_name, bbox, channels, all_channels, status,
+    done_until::text AS done_until, events, bytes::text AS bytes, failures, error, expires_at::text AS expires_at`;
+
+async function setupRecordings(config: ConfigStateless): Promise<boolean> {
+    try {
+        for (const statement of SETUP_RECORDINGS) await config.pg.execute(statement);
+        return true;
+    } catch (err) {
+        console.error('error - [replay] recordings setup failed:', err instanceof Error ? err.message : String(err));
+        return false;
+    }
+}
+
+/** One Features owner's drawn-shape history for a window: the state at `start` plus every change to `end`. */
+async function shapeWindow(config: ConfigStateless, owner: string, start: Date, end: Date, bbox: [number, number, number, number] | null): Promise<{ initial: ShapeRow[]; changes: ShapeRow[] }> {
+    const cols = sql`id::text AS id, username, feature_id, op, changed_at::text AS changed_at, path, deleted, properties, ST_AsGeoJSON(geometry)::json AS geometry`;
+    const inBox = (col: ReturnType<typeof sql>) => bbox === null ? sql`` : sql`AND (${col} IS NULL OR ${col} && ST_MakeEnvelope(${bbox[0]}, ${bbox[1]}, ${bbox[2]}, ${bbox[3]}, 4326))`;
+    const initial = await rows<ShapeRow>(config, sql`
+        SELECT ${cols} FROM replay_shape_history WHERE id IN (
+            SELECT id FROM (
+                SELECT DISTINCT ON (feature_id) id, op, geometry
+                FROM replay_shape_history
+                WHERE changed_at <= ${start.toISOString()}::timestamptz AND username = ${owner}
+                ORDER BY feature_id, changed_at DESC, id DESC
+            ) last
+            WHERE last.op NOT IN ('delete', 'purge') ${inBox(sql`last.geometry`)}
+        )
+        ORDER BY id
+    `);
+    const changes = await rows<ShapeRow>(config, sql`
+        SELECT ${cols} FROM replay_shape_history
+        WHERE changed_at > ${start.toISOString()}::timestamptz AND changed_at <= ${end.toISOString()}::timestamptz
+          AND username = ${owner} ${inBox(sql`geometry`)}
+        ORDER BY id
+        LIMIT ${V1_MAX_ROWS}
+    `);
+    return { initial, changes };
+}
+
+/** Claim one recording that has an hour ready to copy (or is ready to finish). */
+async function claimRecording(config: ConfigStateless): Promise<RecordingRow | undefined> {
+    const found = await rows<RecordingRow>(config, sql`
+        UPDATE replay_recording SET claimed_until = now() + interval '5 minutes'
+        WHERE id = (
+            SELECT id FROM replay_recording
+            WHERE status = 'recording'
+              AND (claimed_until IS NULL OR claimed_until < now())
+              AND LEAST(done_until + make_interval(secs => ${CHUNK_MS / 1000}), end_at) <= now() - make_interval(secs => ${SETTLE_MS / 1000})
+            ORDER BY done_until
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING ${RECORDING_COLS}
+    `);
+    return found[0];
+}
+
+async function finishRecording(config: ConfigStateless, rec: RecordingRow): Promise<void> {
+    const shapes = await shapeWindow(config, rec.owner, new Date(rec.start_at), new Date(rec.end_at), rec.bbox);
+    const n = shapes.initial.length + shapes.changes.length;
+    const data = gzipSync(Buffer.from(JSON.stringify(shapes)));
+    await config.pg.transaction(async (tx) => {
+        await tx.execute(sql`
+            INSERT INTO replay_recording_part (recording, seq, kind, part_start, events, data)
+            VALUES (${rec.id}, (SELECT COALESCE(max(seq), 0) + 1 FROM replay_recording_part WHERE recording = ${rec.id}),
+                    'shapes', NULL, ${n}, ${data})
+        `);
+        await tx.execute(sql`
+            UPDATE replay_recording SET status = 'ready', bytes = bytes + ${data.length}, failures = 0, error = NULL, claimed_until = NULL
+            WHERE id = ${rec.id}
+        `);
+    });
+}
+
+/** Copy the next hour of one claimed recording from the TAK Server, or finish it. */
+async function copyStep(config: ConfigStateless, rec: RecordingRow): Promise<void> {
+    try {
+        const doneUntil = Date.parse(rec.done_until);
+        const end = Date.parse(rec.end_at);
+        const next = nextStep(doneUntil, end, Date.now());
+        if (!next) {
+            if (doneUntil >= end) await finishRecording(config, rec);
+            else await config.pg.execute(sql`UPDATE replay_recording SET claimed_until = NULL WHERE id = ${rec.id}`);
+            return;
+        }
+
+        const api = await takAs(config, rec.owner);
+        // TAK Server includes both ends of the window; stop 1 ms short so hours don't overlap.
+        let feats = await api.Query.saFeats({
+            start: new Date(next.start).toISOString(),
+            end: new Date(next.end - 1).toISOString(),
+            bbox: rec.bbox ?? undefined,
+            filtered: false,
+        });
+        if (rec.scope === 'mission' && rec.mission_guid) {
+            const mission = await api.Mission.get(rec.mission_guid, {});
+            const changes = await api.Mission.changes(rec.mission_guid, {
+                start: new Date(next.start).toISOString(),
+                end: new Date(next.end).toISOString(),
+            });
+            const uids = missionUids(mission as { uids?: unknown[] }, (changes.data ?? []) as Array<{ contentUid?: string }>);
+            feats = feats.filter((f) => {
+                const uid = featureUid(f as { id?: unknown; properties?: Record<string, unknown> | null });
+                return uid !== undefined && uids.has(uid);
+            });
+        }
+
+        const data = gzipSync(Buffer.from(JSON.stringify(feats)));
+        await config.pg.transaction(async (tx) => {
+            await tx.execute(sql`
+                INSERT INTO replay_recording_part (recording, seq, kind, part_start, events, data)
+                VALUES (${rec.id}, (SELECT COALESCE(max(seq), 0) + 1 FROM replay_recording_part WHERE recording = ${rec.id}),
+                        'tak', ${new Date(next.start).toISOString()}::timestamptz, ${feats.length}, ${data})
+            `);
+            await tx.execute(sql`
+                UPDATE replay_recording
+                SET done_until = ${new Date(next.end).toISOString()}::timestamptz, events = events + ${feats.length},
+                    bytes = bytes + ${data.length}, failures = 0, error = NULL, claimed_until = NULL
+                WHERE id = ${rec.id}
+            `);
+        });
+    } catch (err) {
+        const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+        console.error(`error - [replay] recording ${String(rec.id)} copy failed:`, message);
+        await config.pg.execute(sql`
+            UPDATE replay_recording
+            SET failures = failures + 1, error = ${message},
+                status = CASE WHEN failures + 1 >= ${MAX_FAILURES} THEN 'failed' ELSE status END,
+                claimed_until = now() + interval '1 minute'
+            WHERE id = ${rec.id}
+        `);
+    }
+}
+
+let recorderBusy = false;
+
+/** One recorder run: copy up to STEPS_PER_RUN ready hours, oldest first. */
+export async function runRecorder(config: ConfigStateless): Promise<void> {
+    if (recorderBusy) return;
+    recorderBusy = true;
+    try {
+        for (let i = 0; i < STEPS_PER_RUN; i++) {
+            const rec = await claimRecording(config);
+            if (!rec) break;
+            await copyStep(config, rec);
+        }
+    } finally {
+        recorderBusy = false;
+    }
+}
+
+async function cleanupRecordings(config: ConfigStateless): Promise<void> {
+    const gone = await rows<{ id: number }>(config, sql`DELETE FROM replay_recording WHERE expires_at < now() RETURNING id::int AS id`);
+    if (gone.length) console.log(`ok - [replay] removed ${String(gone.length)} recording(s) past their ${String(RECORDING_KEEP_DAYS)} days`);
+}
+
+async function getRecording(config: ConfigStateless, id: number): Promise<RecordingRow> {
+    const found = await rows<RecordingRow>(config, sql`SELECT ${RECORDING_COLS} FROM replay_recording WHERE id = ${id}`);
+    if (!found.length) throw new Err(404, null, 'Recording not found');
+    return found[0];
+}
+
+async function allowed(config: ConfigStateless, rec: RecordingRow, viewer: Viewer): Promise<boolean> {
+    const ok = rec.scope === 'mission' && rec.mission_guid && rec.owner !== viewer.email && !viewer.cloudAdmin
+        ? await missionOk(config, viewer.email, rec.mission_guid)
+        : false;
+    return canView(rec, viewer, ok);
+}
+
+const Recording = Type.Object({
+    id: Type.Integer(),
+    name: Type.String(),
+    owner: Type.String(),
+    created_at: Type.String(),
+    start: Type.String(),
+    end: Type.String(),
+    scope: Type.String(),
+    mission_name: Type.Union([Type.String(), Type.Null()]),
+    area: Type.Boolean(),
+    all_channels: Type.Boolean(),
+    channels: Type.Array(Type.String()),
+    status: Type.String(),
+    done_until: Type.String(),
+    events: Type.Integer(),
+    bytes: Type.Integer(),
+    error: Type.Union([Type.String(), Type.Null()]),
+    expires_at: Type.String(),
+    can_change: Type.Boolean(),
+});
+
+function recordingOut(rec: RecordingRow, viewer: Viewer): Static<typeof Recording> {
+    return {
+        id: rec.id,
+        name: rec.name,
+        owner: rec.owner,
+        created_at: rec.created_at,
+        start: rec.start_at,
+        end: rec.end_at,
+        scope: rec.scope,
+        mission_name: rec.mission_name,
+        area: rec.bbox !== null,
+        all_channels: rec.all_channels,
+        channels: rec.channels,
+        status: rec.status,
+        done_until: rec.done_until,
+        events: rec.events,
+        bytes: Number(rec.bytes),
+        error: rec.error,
+        expires_at: rec.expires_at,
+        can_change: canChange(rec, viewer),
+    };
+}
+
 const ShapeChange = Type.Object({
     id: Type.String(),
     username: Type.String(),
@@ -329,6 +771,22 @@ export default async function router(schema: Schema, config: ConfigStateless) {
     }, CLEANUP_EVERY_MS);
     timer.unref();
 
+    const recordings = await setupRecordings(config);
+    if (recordings) {
+        const recorder = setInterval(() => {
+            runRecorder(config).catch((err: unknown) => {
+                console.error('error - [replay] recorder failed:', err instanceof Error ? err.message : String(err));
+            });
+        }, RECORDER_EVERY_MS);
+        recorder.unref();
+        const expiry = setInterval(() => {
+            cleanupRecordings(config).catch((err: unknown) => {
+                console.error('error - [replay] recording cleanup failed:', err instanceof Error ? err.message : String(err));
+            });
+        }, 60 * 60 * 1000);
+        expiry.unref();
+    }
+
     await schema.get('/replay/status', {
         name: 'Replay Status',
         group: 'Replay',
@@ -342,6 +800,8 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                 checked: Type.String(),
             }),
             retention_days: Type.Integer(),
+            recordings: Type.Boolean(),
+            keep_days: Type.Integer(),
         }),
         security: Auth.security({ token: true }),
     }, async (req, res) => {
@@ -354,6 +814,8 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                 // Why recording is off is for administrators; others only see that it is off.
                 shapes: admin ? capture : { enabled: capture.enabled, checked: capture.checked },
                 retention_days: await retentionDays(config),
+                recordings,
+                keep_days: RECORDING_KEEP_DAYS,
             });
         } catch (err) {
             Err.respond(err, res);
@@ -513,6 +975,186 @@ export default async function router(schema: Schema, config: ConfigStateless) {
         try {
             await Auth.as_user(config, req);
             res.json(await convertV1(req.body.event.name, req.body.cots));
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.get('/replay/recordings', {
+        name: 'Replay Recordings',
+        group: 'Replay',
+        description: 'Recordings this user may open, newest first',
+        res: Type.Object({ items: Type.Array(Recording) }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const viewer = await viewerFor(config, user.email, user.is_admin());
+            const all = await rows<RecordingRow>(config, sql`SELECT ${RECORDING_COLS} FROM replay_recording ORDER BY created_at DESC, id DESC`);
+            const items: Array<Static<typeof Recording>> = [];
+            for (const rec of all) {
+                if (await allowed(config, rec, viewer)) items.push(recordingOut(rec, viewer));
+            }
+            res.json({ items });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.post('/replay/recordings', {
+        name: 'Create Replay Recording',
+        group: 'Replay',
+        description: 'Record a window from the TAK Server: everything the user\'s channels see, or one Data Sync',
+        body: Type.Object({
+            name: Type.String(),
+            start: Type.String({ description: 'ISO 8601 start' }),
+            end: Type.String({ description: 'ISO 8601 end (may be in the future: the recording fills as time passes)' }),
+            scope: Type.Union([Type.Literal('channels'), Type.Literal('mission')]),
+            mission: Type.Optional(Type.Object({ guid: Type.String(), name: Type.String() })),
+            bbox: Type.Optional(Type.String({ description: 'minLon,minLat,maxLon,maxLat; omit for everywhere' })),
+        }),
+        res: Recording,
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            if (!recordings) throw new Err(503, null, 'Recordings are not available: see the CloudTAK API log');
+            const { name, start, end } = parseRecording(req.body, Date.now());
+            const bbox = parseBbox(req.body.bbox);
+            if (req.body.scope === 'mission' && !req.body.mission) throw new Err(400, null, 'Pick a Data Sync');
+
+            const open = await rows<{ n: number }>(config, sql`SELECT count(*)::int AS n FROM replay_recording WHERE owner = ${user.email} AND status = 'recording'`);
+            if (open[0].n >= MAX_OPEN_RECORDINGS) throw new Err(400, null, `You can have at most ${String(MAX_OPEN_RECORDINGS)} recordings still filling`);
+
+            let api: TakApi;
+            try {
+                api = await takAs(config, user.email);
+            } catch {
+                throw new Err(400, null, 'Your CloudTAK account has no TAK Server certificate yet: log out and in again');
+            }
+            const id = await takIdentity(api);
+            let mission: { guid: string; name: string } | null = null;
+            if (req.body.scope === 'mission' && req.body.mission) {
+                try {
+                    await api.Mission.get(req.body.mission.guid, {});
+                } catch {
+                    throw new Err(400, null, 'You cannot open that Data Sync');
+                }
+                mission = req.body.mission;
+            }
+
+            const created = await rows<RecordingRow>(config, sql`
+                INSERT INTO replay_recording (name, owner, start_at, end_at, scope, mission_guid, mission_name, bbox,
+                                              channels, all_channels, done_until, expires_at)
+                VALUES (${name}, ${user.email}, ${start.toISOString()}::timestamptz, ${end.toISOString()}::timestamptz,
+                        ${req.body.scope}, ${mission?.guid ?? null}, ${mission?.name ?? null},
+                        ${bbox ? JSON.stringify(bbox) : null}::text::jsonb,
+                        ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(id.channels)}::text::jsonb)), ${id.takAdmin}, ${start.toISOString()}::timestamptz,
+                        ${expiresAt(end).toISOString()}::timestamptz)
+                RETURNING ${RECORDING_COLS}
+            `);
+            res.json(recordingOut(created[0], await viewerFor(config, user.email, user.is_admin())));
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.patch('/replay/recordings/:id', {
+        name: 'Rename Replay Recording',
+        group: 'Replay',
+        description: 'The recorder or a CloudTAK administrator: rename a recording',
+        params: Type.Object({ id: Type.Integer() }),
+        body: Type.Object({ name: Type.String() }),
+        res: Recording,
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const viewer = await viewerFor(config, user.email, user.is_admin());
+            const rec = await getRecording(config, req.params.id);
+            if (!canChange(rec, viewer)) throw new Err(403, null, 'Only the person who recorded it or an administrator can rename it');
+            const { name } = parseRecording({ name: req.body.name, start: rec.start_at, end: rec.end_at }, Date.parse(rec.end_at));
+            const updated = await rows<RecordingRow>(config, sql`UPDATE replay_recording SET name = ${name} WHERE id = ${rec.id} RETURNING ${RECORDING_COLS}`);
+            res.json(recordingOut(updated[0], viewer));
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.delete('/replay/recordings/:id', {
+        name: 'Delete Replay Recording',
+        group: 'Replay',
+        description: 'The recorder or a CloudTAK administrator: delete a recording',
+        params: Type.Object({ id: Type.Integer() }),
+        res: Type.Object({ status: Type.Integer(), message: Type.String() }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const viewer = await viewerFor(config, user.email, user.is_admin());
+            const rec = await getRecording(config, req.params.id);
+            if (!canChange(rec, viewer)) throw new Err(403, null, 'Only the person who recorded it or an administrator can delete it');
+            await config.pg.execute(sql`DELETE FROM replay_recording WHERE id = ${rec.id}`);
+            res.json({ status: 200, message: 'Recording deleted' });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.get('/replay/recordings/:id/parts', {
+        name: 'Replay Recording Parts',
+        group: 'Replay',
+        description: 'The stored parts of a recording (one per hour, plus Features)',
+        params: Type.Object({ id: Type.Integer() }),
+        res: Type.Object({
+            recording: Recording,
+            parts: Type.Array(Type.Object({ seq: Type.Integer(), kind: Type.String(), events: Type.Integer() })),
+        }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const viewer = await viewerFor(config, user.email, user.is_admin());
+            const rec = await getRecording(config, req.params.id);
+            if (!await allowed(config, rec, viewer)) throw new Err(404, null, 'Recording not found');
+            const parts = await rows<{ seq: number; kind: string; events: number }>(config, sql`
+                SELECT seq, kind, events FROM replay_recording_part WHERE recording = ${rec.id} ORDER BY seq
+            `);
+            res.json({ recording: recordingOut(rec, viewer), parts });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    await schema.get('/replay/recordings/:id/parts/:seq', {
+        name: 'Replay Recording Part',
+        group: 'Replay',
+        description: 'One stored part: TAK Server reports for an hour, or the recorder\'s Features',
+        params: Type.Object({ id: Type.Integer(), seq: Type.Integer() }),
+        res: Type.Object({
+            kind: Type.String(),
+            tak: Type.Optional(Type.Array(Type.Unknown())),
+            initial: Type.Optional(Type.Array(ShapeChange)),
+            changes: Type.Optional(Type.Array(ShapeChange)),
+        }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const viewer = await viewerFor(config, user.email, user.is_admin());
+            const rec = await getRecording(config, req.params.id);
+            if (!await allowed(config, rec, viewer)) throw new Err(404, null, 'Recording not found');
+            const part = await rows<{ kind: string; data: Buffer }>(config, sql`
+                SELECT kind, data FROM replay_recording_part WHERE recording = ${rec.id} AND seq = ${req.params.seq}
+            `);
+            if (!part.length) throw new Err(404, null, 'Part not found');
+            const body: unknown = JSON.parse(gunzipSync(part[0].data).toString('utf8'));
+            if (part[0].kind === 'shapes') {
+                const s = body as { initial: ShapeRow[]; changes: ShapeRow[] };
+                res.json({ kind: 'shapes', initial: s.initial, changes: s.changes });
+            } else {
+                res.json({ kind: 'tak', tak: body as unknown[] });
+            }
         } catch (err) {
             Err.respond(err, res);
         }

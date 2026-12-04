@@ -29,7 +29,7 @@ export type LoadOptions = {
     start: number;
     end: number;
     bbox?: Bbox;
-    /** Administrators: '' = everyone's unshared shapes, an email = that user's. Others: ignored. */
+    /** Administrators: '' = everyone's Features, an email = that user's. Others: ignored. */
     user?: string;
     isCancelled: () => boolean;
     onProgress: (done: number, total: number, reports: number) => void;
@@ -75,7 +75,7 @@ export async function loadWindow(api: PluginAPI, opts: LoadOptions): Promise<Loa
                 after = page.next;
             } while (after && !opts.isCancelled());
         } catch (err) {
-            // TAK history still plays; say why unshared shapes are missing.
+            // TAK history still plays; say why Features are missing.
             result.shapesError = err instanceof Error ? err.message : String(err);
         }
     }

@@ -4,8 +4,8 @@
  *  - KML: moving units become gx:Track (Google Earth's time slider plays them),
  *    everything else one placemark per version with a TimeSpan.
  * Ported from Replay v1 (core-integration/api/stateless/lib/replay-export.ts). Differences:
- * local time is the viewer's own time zone (v1 looked it up from each position), and
- * KML is a plain .kml (v1 zipped it as .kmz).
+ * local time is the viewer's own time zone (v1 looked it up from each position). KML is
+ * zipped into a .kmz like v1, with the small ZIP writer below (no library needed).
  */
 import type { Timeline, Item, Version, Geometry } from './timeline.ts';
 
@@ -188,7 +188,7 @@ function span(begin: number, end: number): string {
 
 const FOLDERS: Array<[string, string]> = [
     ['aircraft', 'Aircraft'], ['uas', 'UAS'], ['ground', 'Ground'],
-    ['maritime', 'Maritime'], ['other', 'Other'], ['drawn', 'Shapes and drawings'],
+    ['maritime', 'Maritime'], ['other', 'Other'], ['drawn', 'Shapes and Features'],
 ];
 
 export function buildKml(tl: Timeline, name: string): string {
@@ -244,4 +244,70 @@ export function buildKml(tl: Timeline, name: string): string {
             .map(([key, label]) => `<Folder><name>${label}</name>${(folders.get(key) ?? []).join('')}</Folder>`)
             .join('')
         + '</Document></kml>\n';
+}
+
+const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+        table[n] = c >>> 0;
+    }
+    return table;
+})();
+
+export function crc32(bytes: Uint8Array): number {
+    let c = 0xFFFFFFFF;
+    for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+/**
+ * A .kmz: a ZIP holding doc.kml, stored without compression (Google Earth, ArcGIS
+ * and ATAK all read stored ZIP entries).
+ */
+export function buildKmz(kml: string): Uint8Array {
+    const name = new TextEncoder().encode('doc.kml');
+    const data = new TextEncoder().encode(kml);
+    const crc = crc32(data);
+    const local = new Uint8Array(30 + name.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034B50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8 names
+    lv.setUint16(8, 0, true); // stored
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, name.length, true);
+    local.set(name, 30);
+
+    const central = new Uint8Array(46 + name.length);
+    const cv = new DataView(central.buffer);
+    cv.setUint32(0, 0x02014B50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, name.length, true);
+    cv.setUint32(42, 0, true); // local header offset
+    central.set(name, 46);
+
+    const end = new Uint8Array(22);
+    const ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054B50, true);
+    ev.setUint16(8, 1, true);
+    ev.setUint16(10, 1, true);
+    ev.setUint32(12, central.length, true);
+    ev.setUint32(16, local.length + data.length, true);
+
+    const out = new Uint8Array(local.length + data.length + central.length + end.length);
+    out.set(local, 0);
+    out.set(data, local.length);
+    out.set(central, local.length + data.length);
+    out.set(end, local.length + data.length + central.length);
+    return out;
 }

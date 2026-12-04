@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildTimeline, type FeatureLike, type ShapeChange } from '../plugin/lib/timeline.ts';
-import { buildCsv, buildKml, CSV_COLUMNS } from '../plugin/lib/export.ts';
+import { buildCsv, buildKml, buildKmz, crc32, CSV_COLUMNS } from '../plugin/lib/export.ts';
 import { toV2File, readV2, fromConverted, fileBase, V2_FORMAT } from '../plugin/lib/format.ts';
 
 const T = Date.parse('2026-09-12T23:00:00Z');
@@ -44,7 +44,7 @@ test('KML: a moving unit is a gx:Track; a drawn shape has a TimeSpan ending at i
     assert.ok(kml.includes('<name>Replay test &amp; check</name>'));
     assert.equal((kml.match(/<gx:Track>/g) ?? []).length, 1);
     assert.equal((kml.match(/<when>/g) ?? []).length, 3);
-    assert.ok(kml.includes('<Folder><name>Shapes and drawings</name>'));
+    assert.ok(kml.includes('<Folder><name>Shapes and Features</name>'));
     assert.ok(kml.includes(`<TimeSpan><begin>${iso(MIN)}</begin><end>${iso(10 * MIN)}</end></TimeSpan>`));
     assert.ok(kml.includes('<Polygon>'));
 });
@@ -68,6 +68,19 @@ test('v1 conversion result becomes timeline inputs', () => {
 });
 
 test('file names are safe', () => {
-    assert.equal(fileBase('2026-09-12 23:00 UTC'), 'replay-2026-09-12_23_00_UTC');
-    assert.equal(fileBase('***'), 'replay-export');
+    assert.equal(fileBase('1234 Elm Street Fire'), '1234 Elm Street Fire');
+    assert.equal(fileBase('2026-09-12 23:00 UTC'), '2026-09-12 23_00 UTC');
+    assert.equal(fileBase('a/b\\c: "d"'), 'a_b_c_ _d');
+    assert.equal(fileBase('***'), 'Replay');
+});
+
+test('KMZ: a valid ZIP with doc.kml', () => {
+    assert.equal(crc32(new TextEncoder().encode('123456789')), 0xCBF43926);
+    const kml = '<?xml version="1.0"?><kml><Document><name>1234 Elm Street Fire</name></Document></kml>';
+    const z = buildKmz(kml);
+    const v = new DataView(z.buffer);
+    assert.equal(v.getUint32(0, true), 0x04034B50);
+    assert.equal(new TextDecoder().decode(z.slice(30, 37)), 'doc.kml');
+    assert.equal(new TextDecoder().decode(z.slice(37, 37 + kml.length)), kml);
+    assert.equal(v.getUint32(z.length - 22, true), 0x06054B50);
 });

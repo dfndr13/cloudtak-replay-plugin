@@ -3,10 +3,11 @@
 // stubbed here, and the recorder is run directly instead of waiting for its timer.
 import test from 'node:test';
 import assert from 'node:assert';
+import { sql } from 'drizzle-orm';
 import Flight from './flight.js';
 import {
-    parseRecording, nextStep, canView, canChange, missionUids, featureUid, expiresAt, runRecorder,
-    CHUNK_MS, SETTLE_MS, RECORDING_KEEP_DAYS,
+    parseRecording, nextStep, canView, canChange, missionUids, featureUid, runRecorder,
+    CHUNK_MS, SETTLE_MS,
 } from '../stateless/routes/plugin-replay.js';
 
 const flight = new Flight();
@@ -60,6 +61,12 @@ test('mock TAK Server: history, channels and isAdmin', () => {
             }))) }));
             return true;
         }
+        if (req.method === 'GET' && url.pathname.startsWith('/Marti/api/missions/guid/')) {
+            // No Data Syncs on the mock TAK Server: every lookup is "not found".
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'Mission not found' }));
+            return true;
+        }
         if (req.method === 'GET' && url.pathname === '/Marti/api/util/isAdmin') {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end('false');
@@ -85,7 +92,6 @@ test('nextStep: hour steps, waits for the hour to end, stops at the end', () => 
     assert.deepEqual(nextStep(s + HOUR, s + 90 * 60_000, s + 3 * HOUR), { start: s + HOUR, end: s + 90 * 60_000 });
     assert.equal(nextStep(s, s + 2 * HOUR, s + HOUR + SETTLE_MS - 1), undefined);
     assert.equal(nextStep(s + 2 * HOUR, s + 2 * HOUR, s + 9 * HOUR), undefined);
-    assert.equal(expiresAt(END).getTime(), END.getTime() + RECORDING_KEEP_DAYS * 24 * HOUR);
 });
 
 test('canView / canChange: recorder, admins, channels, Data Sync', () => {
@@ -128,6 +134,10 @@ test('create: a recording starts filling', async () => {
     assert.equal(rec.can_change, true);
     assert.equal(rec.all_channels, false);
     assert.ok(rec.channels.length > 0, 'the recorder\'s channels are stored');
+    // Saved recordings are kept until someone deletes them: no expiry date.
+    assert.equal((rec as Record<string, unknown>).expires_at, undefined);
+    const stored = await flight.config!.pg.execute(sql`SELECT expires_at FROM replay_recording WHERE id = ${rec.id}`) as unknown as Array<{ expires_at: unknown }>;
+    assert.equal(stored[0].expires_at, null, 'no expiry date stored');
     await call('alpha', '/api/replay/recordings', 'POST', { name: '', start: START.toISOString(), end: END.toISOString(), scope: 'channels' }, 400);
     await call('alpha', '/api/replay/recordings', 'POST', { name: 'x', start: START.toISOString(), end: END.toISOString(), scope: 'mission' }, 400);
     // An area-limited recording is stored with its box (deleted again so the recorder test sees one recording).
@@ -136,6 +146,11 @@ test('create: a recording starts filling', async () => {
     }) as Rec & { area: boolean };
     assert.equal(boxed.area, true);
     await call('alpha', `/api/replay/recordings/${String(boxed.id)}`, 'DELETE');
+});
+
+test('mission-uids: checks the window and the Data Sync', async () => {
+    await call('alpha', `/api/replay/mission-uids?guid=x&start=${END.toISOString()}&end=${START.toISOString()}`, 'GET', undefined, 400);
+    await call('alpha', `/api/replay/mission-uids?guid=00000000-0000-0000-0000-000000000000&start=${START.toISOString()}&end=${END.toISOString()}`, 'GET', undefined, 400);
 });
 
 test('recorder: copies both hours from the TAK Server, then finishes', async () => {

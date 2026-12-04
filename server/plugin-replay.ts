@@ -22,7 +22,7 @@
  * Server one hour at a time, with the recorder's own certificate, into
  * replay_recording_part (compressed), so a recording stands on its own and finishes
  * with the browser closed. An end time in the future keeps filling as time passes.
- * Recordings are kept RECORDING_KEEP_DAYS after their end time.
+ * Saved recordings are kept until someone deletes them.
  *
  * Who sees a recording: its recorder and CloudTAK administrators; a Data Sync recording
  * everyone who can open that Data Sync; any other recording everyone who is in every
@@ -64,8 +64,6 @@ const CLEANUP_BATCH = 10000;
  */
 const ALIVE_DAYS = 7;
 
-/** Recordings are deleted this many days after their end time. */
-export const RECORDING_KEEP_DAYS = 14;
 /** Longest recording window. */
 export const MAX_RECORDING_MS = 7 * 24 * 60 * 60 * 1000;
 /** How far ahead a recording may start or end. */
@@ -104,8 +102,11 @@ const SETUP_RECORDINGS = [
         failures       INTEGER     NOT NULL DEFAULT 0,
         error          TEXT,
         claimed_until  TIMESTAMPTZ,
-        expires_at     TIMESTAMPTZ NOT NULL
+        expires_at     TIMESTAMPTZ
     )`,
+    // Saved recordings are kept until deleted (the first v2 builds expired them after 14 days).
+    sql`ALTER TABLE replay_recording ALTER COLUMN expires_at DROP NOT NULL`,
+    sql`UPDATE replay_recording SET expires_at = NULL WHERE expires_at IS NOT NULL`,
     sql`CREATE INDEX IF NOT EXISTS replay_recording_status ON replay_recording (status, done_until)`,
     sql`CREATE TABLE IF NOT EXISTS replay_recording_part (
         recording   BIGINT      NOT NULL REFERENCES replay_recording (id) ON DELETE CASCADE,
@@ -280,10 +281,6 @@ export function nextStep(doneUntil: number, end: number, now: number): { start: 
     const stepEnd = Math.min(doneUntil + CHUNK_MS, end);
     if (stepEnd > now - SETTLE_MS) return undefined;
     return { start: doneUntil, end: stepEnd };
-}
-
-export function expiresAt(end: Date): Date {
-    return new Date(end.getTime() + RECORDING_KEEP_DAYS * 24 * 60 * 60 * 1000);
 }
 
 export type RecordingAccess = {
@@ -527,7 +524,7 @@ type RecordingRow = {
     bytes: string;
     failures: number;
     error: string | null;
-    expires_at: string;
+    expires_at: string | null;
 };
 
 const RECORDING_COLS = sql`id::int AS id, name, owner, created_at::text AS created_at, start_at::text AS start_at,
@@ -682,11 +679,6 @@ export async function runRecorder(config: ConfigStateless): Promise<void> {
     }
 }
 
-async function cleanupRecordings(config: ConfigStateless): Promise<void> {
-    const gone = await rows<{ id: number }>(config, sql`DELETE FROM replay_recording WHERE expires_at < now() RETURNING id::int AS id`);
-    if (gone.length) console.log(`ok - [replay] removed ${String(gone.length)} recording(s) past their ${String(RECORDING_KEEP_DAYS)} days`);
-}
-
 async function getRecording(config: ConfigStateless, id: number): Promise<RecordingRow> {
     const found = await rows<RecordingRow>(config, sql`SELECT ${RECORDING_COLS} FROM replay_recording WHERE id = ${id}`);
     if (!found.length) throw new Err(404, null, 'Recording not found');
@@ -717,7 +709,6 @@ const Recording = Type.Object({
     events: Type.Integer(),
     bytes: Type.Integer(),
     error: Type.Union([Type.String(), Type.Null()]),
-    expires_at: Type.String(),
     can_change: Type.Boolean(),
 });
 
@@ -739,7 +730,6 @@ function recordingOut(rec: RecordingRow, viewer: Viewer): Static<typeof Recordin
         events: rec.events,
         bytes: Number(rec.bytes),
         error: rec.error,
-        expires_at: rec.expires_at,
         can_change: canChange(rec, viewer),
     };
 }
@@ -779,12 +769,6 @@ export default async function router(schema: Schema, config: ConfigStateless) {
             });
         }, RECORDER_EVERY_MS);
         recorder.unref();
-        const expiry = setInterval(() => {
-            cleanupRecordings(config).catch((err: unknown) => {
-                console.error('error - [replay] recording cleanup failed:', err instanceof Error ? err.message : String(err));
-            });
-        }, 60 * 60 * 1000);
-        expiry.unref();
     }
 
     await schema.get('/replay/status', {
@@ -801,7 +785,6 @@ export default async function router(schema: Schema, config: ConfigStateless) {
             }),
             retention_days: Type.Integer(),
             recordings: Type.Boolean(),
-            keep_days: Type.Integer(),
         }),
         security: Auth.security({ token: true }),
     }, async (req, res) => {
@@ -815,7 +798,6 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                 shapes: admin ? capture : { enabled: capture.enabled, checked: capture.checked },
                 retention_days: await retentionDays(config),
                 recordings,
-                keep_days: RECORDING_KEEP_DAYS,
             });
         } catch (err) {
             Err.respond(err, res);
@@ -980,6 +962,44 @@ export default async function router(schema: Schema, config: ConfigStateless) {
         }
     });
 
+    await schema.get('/replay/mission-uids', {
+        name: 'Replay Data Sync Contents',
+        group: 'Replay',
+        description: 'Uids of the reports that belong to a Data Sync in a window (its contents plus anything added or removed then), so the panel can play one Data Sync',
+        query: Type.Object({
+            guid: Type.String({ description: 'Data Sync guid' }),
+            start: Type.String({ description: 'ISO 8601 start of the window' }),
+            end: Type.String({ description: 'ISO 8601 end of the window' }),
+        }),
+        res: Type.Object({ uids: Type.Array(Type.String()) }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            const user = await Auth.as_user(config, req);
+            const { start, end } = parseWindow(req.query.start, req.query.end);
+            let api: TakApi;
+            try {
+                api = await takAs(config, user.email);
+            } catch {
+                throw new Err(400, null, 'Your CloudTAK account has no TAK Server certificate yet: log out and in again');
+            }
+            let mission: unknown;
+            try {
+                mission = await api.Mission.get(req.query.guid, {});
+            } catch {
+                throw new Err(400, null, 'You cannot open that Data Sync');
+            }
+            const changes = await api.Mission.changes(req.query.guid, {
+                start: start.toISOString(),
+                end: end.toISOString(),
+            });
+            const uids = missionUids(mission as { uids?: unknown[] }, (changes.data ?? []) as Array<{ contentUid?: string }>);
+            res.json({ uids: Array.from(uids) });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
     await schema.get('/replay/recordings', {
         name: 'Replay Recordings',
         group: 'Replay',
@@ -1050,7 +1070,7 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                         ${req.body.scope}, ${mission?.guid ?? null}, ${mission?.name ?? null},
                         ${bbox ? JSON.stringify(bbox) : null}::text::jsonb,
                         ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(id.channels)}::text::jsonb)), ${id.takAdmin}, ${start.toISOString()}::timestamptz,
-                        ${expiresAt(end).toISOString()}::timestamptz)
+                        NULL)
                 RETURNING ${RECORDING_COLS}
             `);
             res.json(recordingOut(created[0], await viewerFor(config, user.email, user.is_admin())));

@@ -1,4 +1,4 @@
-<!-- Replay panel: make a recording, play saved ones, pick what to include, save to a file. -->
+<!-- Replay panel: pick a date and times and Play; Save it if you want to keep it; saved replays below. -->
 <template>
     <div class='replay-panel p-2'>
         <div
@@ -9,110 +9,95 @@
         </div>
 
         <template v-if='!state.active'>
-            <div class='fw-bold small mb-1'>
-                New recording
+            <label class='form-label small mb-1'>Date</label>
+            <input
+                v-model='day'
+                type='date'
+                class='form-control form-control-sm mb-2'
+                :disabled='state.loading'
+            >
+            <div class='d-flex gap-2'>
+                <div class='flex-fill'>
+                    <label class='form-label small mb-1'>From</label>
+                    <input
+                        v-model='fromTime'
+                        type='time'
+                        class='form-control form-control-sm mb-2'
+                        :disabled='state.loading'
+                    >
+                </div>
+                <div class='flex-fill'>
+                    <label class='form-label small mb-1'>To</label>
+                    <input
+                        v-model='toTime'
+                        type='time'
+                        class='form-control form-control-sm mb-2'
+                        :disabled='state.loading'
+                    >
+                </div>
             </div>
-            <label class='form-label small mb-1'>Name</label>
-            <input
-                v-model='recName'
-                type='text'
-                maxlength='120'
-                class='form-control form-control-sm mb-2'
-                placeholder='e.g. 1234 Elm Street Fire'
-                :disabled='saving'
+            <div
+                v-if='nextDay'
+                class='small text-muted mb-2'
             >
-            <label class='form-label small mb-1'>Start</label>
-            <input
-                v-model='recStart'
-                type='datetime-local'
-                class='form-control form-control-sm mb-2'
-                :disabled='saving'
-            >
-            <label class='form-label small mb-1'>End</label>
-            <input
-                v-model='recEnd'
-                type='datetime-local'
-                class='form-control form-control-sm mb-2'
-                :disabled='saving'
-            >
-            <label class='form-label small mb-1'>What to record</label>
+                Ends the next day.
+            </div>
+            <label class='form-label small mb-1'>Show</label>
             <select
-                v-model='recScope'
+                v-model='what'
                 class='form-select form-select-sm mb-2'
-                :disabled='saving'
-                @change='onScope'
+                :disabled='state.loading'
             >
-                <option value='channels'>
-                    Everything my channels see
-                </option>
-                <option value='mission'>
-                    One Data Sync
-                </option>
-            </select>
-            <select
-                v-if='recScope === "mission"'
-                v-model='recMission'
-                class='form-select form-select-sm mb-2'
-                :disabled='saving || !missions.length'
-            >
-                <option
-                    v-if='!missions.length'
-                    value=''
-                >
-                    {{ missionsLoading ? 'Loading Data Syncs...' : 'No Data Syncs found' }}
+                <option value=''>
+                    Everything I can see
                 </option>
                 <option
                     v-for='m in missions'
                     :key='m.guid'
                     :value='m.guid'
                 >
-                    {{ m.name }}
+                    Data Sync: {{ m.name }}
                 </option>
             </select>
-            <label class='form-label small mb-1'>Area</label>
-            <select
-                v-model='recArea'
-                class='form-select form-select-sm mb-2'
-                :disabled='saving'
-            >
-                <option value='all'>
-                    All of it
-                </option>
-                <option value='view'>
-                    Only inside the map on screen now
-                </option>
-            </select>
-            <div class='small text-muted mb-2'>
-                "Only inside the map on screen now" keeps just what is inside the rectangle you see when you click Save: pan and zoom first.
-            </div>
             <button
-                class='btn btn-sm btn-primary w-100'
-                :disabled='saving || !recName.trim() || !recStart || !recEnd || (recScope === "mission" && !recMission)'
-                @click='onRecord'
+                class='btn btn-primary w-100'
+                :disabled='state.loading || !day || !fromTime || !toTime'
+                @click='onPlay'
             >
-                {{ saving ? 'Saving...' : 'Save recording' }}
+                <IconPlayerPlay :size='16' /> Play
             </button>
-            <div class='small text-muted mt-1'>
-                Records what TAK Server archives in that window{{ status ? `, kept ${status.keep_days} days after the end time` : '' }}.
-                An end time later than now keeps recording until then. Data from a feed with Archive off is never stored by TAK Server, so it cannot be recorded.
+
+            <div
+                v-if='state.loading'
+                class='mt-2'
+            >
+                <div class='progress mb-1'>
+                    <div
+                        class='progress-bar'
+                        role='progressbar'
+                        :style='{ width: `${progressPercent}%` }'
+                    />
+                </div>
+                <div class='d-flex align-items-center small'>
+                    <span>Loading...</span>
+                    <button
+                        class='btn btn-sm btn-outline-secondary ms-auto'
+                        @click='state.cancel = true'
+                    >
+                        Cancel
+                    </button>
+                </div>
             </div>
 
             <div class='border-top mt-3 pt-2'>
-                <div class='d-flex align-items-center mb-1'>
-                    <span class='fw-bold small'>Saved recordings</span>
-                    <button
-                        class='btn btn-sm btn-link ms-auto p-0'
-                        :disabled='listing'
-                        @click='refresh'
-                    >
-                        Refresh
-                    </button>
+                <div class='fw-bold small mb-1'>
+                    Saved replays
                 </div>
                 <div
                     v-if='!recordings.length'
                     class='small text-muted'
                 >
-                    {{ listing ? 'Loading...' : 'No recordings you can open yet.' }}
+                    {{ listing ? 'Loading...' : 'None yet. Play a window, then press Save.' }}
                 </div>
                 <div
                     v-for='r in recordings'
@@ -123,33 +108,49 @@
                         {{ r.name }}
                     </div>
                     <div class='small text-muted'>
-                        {{ range(r.start, r.end) }}
-                    </div>
-                    <div class='small text-muted text-break'>
-                        {{ scopeLabel(r) }}{{ r.area ? ', only inside the map rectangle chosen' : '' }}
-                    </div>
-                    <div class='small'>
-                        <span v-if='r.status === "recording"'>Recording: copied up to {{ when(r.done_until) }}</span>
-                        <span v-else-if='r.status === "ready"'>Ready: {{ r.events.toLocaleString() }} reports</span>
-                        <span
-                            v-else
-                            class='text-danger'
-                        >Stopped: {{ r.error }}</span>
+                        {{ range(r.start, r.end) }}{{ r.scope === 'mission' ? ` · Data Sync: ${r.mission_name ?? ''}` : '' }}
                     </div>
                     <div
-                        v-if='r.error && r.status === "recording"'
-                        class='small text-warning'
+                        v-if='r.status === "recording"'
+                        class='small d-flex align-items-center gap-1'
                     >
-                        Retrying: {{ r.error }}
+                        <span
+                            class='spinner-border spinner-border-sm'
+                            role='status'
+                        /> Saving...
                     </div>
-                    <div class='d-flex gap-1 mt-1'>
+                    <div
+                        v-else-if='r.status === "failed"'
+                        class='small text-danger'
+                    >
+                        Failed: {{ r.error }}
+                    </div>
+                    <div class='d-flex flex-wrap gap-1 mt-1'>
                         <button
                             class='btn btn-sm btn-outline-primary'
-                            :disabled='state.loading'
+                            :disabled='state.loading || r.status !== "ready"'
                             @click='onOpenRecording(r)'
                         >
                             Play
                         </button>
+                        <select
+                            class='form-select form-select-sm w-auto'
+                            :disabled='r.status !== "ready" || downloading === r.id'
+                            @change='onDownloadSaved(r, $event)'
+                        >
+                            <option value=''>
+                                {{ downloading === r.id ? 'Preparing...' : 'Download' }}
+                            </option>
+                            <option value='kmz'>
+                                KMZ (Google Earth, ArcGIS, ATAK)
+                            </option>
+                            <option value='csv'>
+                                CSV (Excel, reports)
+                            </option>
+                            <option value='replay'>
+                                Replay file
+                            </option>
+                        </select>
                         <button
                             v-if='r.can_change'
                             class='btn btn-sm btn-outline-secondary'
@@ -168,38 +169,15 @@
                 </div>
             </div>
 
-            <div
-                v-if='state.loading'
-                class='mt-2'
-            >
-                <div class='progress mb-1'>
-                    <div
-                        class='progress-bar'
-                        role='progressbar'
-                        :style='{ width: `${progressPercent}%` }'
-                    />
-                </div>
-                <div class='d-flex align-items-center small'>
-                    <span>Loading... {{ state.progress.reports.toLocaleString() }} reports</span>
-                    <button
-                        class='btn btn-sm btn-outline-secondary ms-auto'
-                        @click='state.cancel = true'
-                    >
-                        Cancel
-                    </button>
-                </div>
-            </div>
-
-
             <details
                 v-if='!state.loading'
                 class='border-top mt-3 pt-2'
             >
                 <summary class='fw-bold small mb-2'>
-                    Open a saved Replay file
+                    Open a Replay file
                 </summary>
                 <label class='btn btn-sm btn-outline-secondary w-100 mb-0'>
-                    {{ opening ? 'Opening...' : 'Open a Replay file' }}
+                    {{ opening ? 'Opening...' : 'Choose a file' }}
                     <input
                         type='file'
                         accept='.json,application/json'
@@ -246,9 +224,55 @@
         </template>
 
         <template v-else>
-            <div class='small mb-2'>
+            <div class='small fw-bold mb-1'>
                 {{ windowLabel }}
             </div>
+            <div
+                v-if='state.loading'
+                class='d-flex align-items-center small mb-2'
+            >
+                <span
+                    class='spinner-border spinner-border-sm me-1'
+                    role='status'
+                />
+                <span>Loading the rest ({{ state.progress.done }} of {{ state.progress.total }})...</span>
+                <button
+                    class='btn btn-sm btn-link ms-auto p-0'
+                    @click='state.cancel = true'
+                >
+                    Stop loading
+                </button>
+            </div>
+
+            <template v-if='state.window'>
+                <div
+                    v-if='state.savedAs'
+                    class='small text-success mb-2'
+                >
+                    Saved as "{{ state.savedAs }}". It is under Saved replays.
+                </div>
+                <div
+                    v-else
+                    class='d-flex gap-2 mb-2'
+                >
+                    <input
+                        v-model='saveName'
+                        type='text'
+                        maxlength='120'
+                        class='form-control form-control-sm'
+                        placeholder='Name, e.g. 1234 Elm Street Fire'
+                        :disabled='saving'
+                    >
+                    <button
+                        class='btn btn-sm btn-primary'
+                        :disabled='saving || !saveName.trim()'
+                        @click='onSave'
+                    >
+                        {{ saving ? 'Saving...' : 'Save' }}
+                    </button>
+                </div>
+            </template>
+
             <label class='form-label small d-block mb-1'>Show</label>
             <div
                 v-for='c in CATEGORIES'
@@ -298,11 +322,12 @@
                 Use the player at the bottom of the map. Replayed items have an amber ring and
                 are never saved to your features.
             </div>
-            <label class='form-label small mb-1'>Save to a file (named "{{ fileName }}")</label>
+            <label class='form-label small mb-1'>Download</label>
             <div class='d-flex gap-2 mb-2'>
                 <select
                     v-model='exportFormat'
                     class='form-select form-select-sm'
+                    :disabled='state.loading'
                 >
                     <option value='kmz'>
                         KMZ (Google Earth, ArcGIS, ATAK)
@@ -316,6 +341,7 @@
                 </select>
                 <button
                     class='btn btn-sm btn-outline-primary'
+                    :disabled='state.loading'
                     @click='downloadAs(exportFormat)'
                 >
                     Download
@@ -323,9 +349,9 @@
             </div>
             <button
                 class='btn btn-sm btn-outline-danger w-100'
-                @click='stop'
+                @click='onClose'
             >
-                Clear replay
+                Close replay
             </button>
         </template>
 
@@ -352,22 +378,23 @@
 
 <script setup lang='ts'>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { IconPlayerPlay } from '@tabler/icons-vue';
 import { std } from '../../../src/std.ts';
 import { CATEGORIES, type Category } from './timeline.ts';
 import {
-    runtime, state, timeline, inputs, stop, redraw, show, downloadAs,
-    listRecordings, createRecording, renameRecording, deleteRecording, openRecording, type Recording,
+    state, timeline, stop, redraw, show, downloadAs, load, saveCurrent, windowName,
+    listRecordings, renameRecording, deleteRecording, openRecording, downloadRecording, type Recording,
 } from './store.ts';
-import { readFile, listV1, openV1, fileBase, type V1Event } from './files.ts';
-import type { Bbox } from './loader.ts';
+import { readFile, listV1, openV1, type V1Event } from './files.ts';
 
-type Status = { version: string; admin: boolean; shapes: { enabled: boolean; reason?: string }; retention_days: number; recordings: boolean; keep_days: number };
+type Status = { version: string; admin: boolean; shapes: { enabled: boolean; reason?: string }; retention_days: number; recordings: boolean };
 type Mission = { name: string; guid: string };
 
 const LABELS: Record<Category, string> = {
     aircraft: 'Aircraft', uas: 'UAS', ground: 'Ground units', maritime: 'Maritime',
     shapes: 'Shapes and Features', other: 'Other',
 };
+const DAY = 24 * 60 * 60 * 1000;
 
 const status = ref<Status | undefined>();
 const error = ref('');
@@ -376,47 +403,53 @@ const opening = ref(false);
 const v1Events = ref<V1Event[]>([]);
 const v1Selected = ref<number | undefined>();
 
-const recName = ref('');
-const recScope = ref<'channels' | 'mission'>('channels');
-const recMission = ref('');
-const recArea = ref<'all' | 'view'>('all');
-const saving = ref(false);
 const missions = ref<Mission[]>([]);
-const missionsLoading = ref(false);
+const what = ref('');
 const recordings = ref<Recording[]>([]);
 const listing = ref(false);
+const saving = ref(false);
+const saveName = ref('');
+const downloading = ref<number | undefined>();
 let poll: ReturnType<typeof setInterval> | undefined;
 
-/** datetime-local value (local time, no zone). */
-function localValue(ms: number): string {
-    const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60_000);
-    return d.toISOString().slice(0, 16);
+function pad(n: number): string {
+    return String(n).padStart(2, '0');
 }
-const recStart = ref(localValue(Date.now() - 60 * 60_000));
-const recEnd = ref(localValue(Date.now()));
+function dayValue(d: Date): string {
+    return `${String(d.getFullYear())}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function timeValue(d: Date): string {
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+const hourAgo = new Date(Date.now() - 60 * 60_000);
+const day = ref(dayValue(hourAgo));
+const fromTime = ref(timeValue(hourAgo));
+const toTime = ref(timeValue(new Date()));
+
+/** The window in the boxes; a To time at or before From means the next day. */
+const picked = computed(() => {
+    const start = new Date(`${day.value}T${fromTime.value}`).getTime();
+    let end = new Date(`${day.value}T${toTime.value}`).getTime();
+    if (Number.isNaN(start) || Number.isNaN(end)) return undefined;
+    if (end <= start) end += DAY;
+    return { start, end };
+});
+const nextDay = computed(() => Boolean(fromTime.value && toTime.value && toTime.value <= fromTime.value));
 
 const progressPercent = computed(() => state.progress.total ? Math.round(100 * state.progress.done / state.progress.total) : 0);
 
 const windowLabel = computed(() => {
     const tl = timeline.value;
     if (!tl) return '';
-    return range(new Date(tl.start).toISOString(), new Date(tl.end).toISOString());
+    return range(new Date(tl.start).toISOString(), new Date(state.window?.end ?? tl.end).toISOString());
 });
 
-const fileName = computed(() => inputs.value ? fileBase(inputs.value.name) : '');
-
 function when(iso: string): string {
-    return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 function range(a: string, b: string): string {
     return `${when(a)} to ${when(b)}`;
-}
-
-function scopeLabel(r: Recording): string {
-    if (r.scope === 'mission') return `Data Sync: ${r.mission_name ?? ''}`;
-    if (r.all_channels) return 'All channels (recorded by a TAK administrator)';
-    return r.channels.length ? `Channels: ${r.channels.join(', ')}` : 'Channels: none';
 }
 
 async function refresh(): Promise<void> {
@@ -442,71 +475,66 @@ onMounted(async () => {
         return;
     }
     await refresh();
-    // Keep "copied up to" moving while a recording fills.
+    try {
+        const body = await std('/api/marti/mission') as { items: Mission[] };
+        missions.value = body.items
+            .filter((m) => m.guid && m.name)
+            .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+        // No Data Syncs listed: "Everything I can see" still works.
+    }
+    // While a saved replay is still saving, check every few seconds.
     poll = setInterval(() => {
-        if (!state.active && recordings.value.some((r) => r.status === 'recording')) void refresh();
-    }, 20_000);
+        if (recordings.value.some((r) => r.status === 'recording')) void refresh();
+    }, 5_000);
 });
 
 onUnmounted(() => {
     if (poll) clearInterval(poll);
 });
 
-async function onScope(): Promise<void> {
-    if (recScope.value !== 'mission' || missions.value.length || missionsLoading.value) return;
-    missionsLoading.value = true;
-    try {
-        const body = await std('/api/marti/mission') as { items: Mission[] };
-        missions.value = body.items
-            .filter((m) => m.guid && m.name)
-            .sort((a, b) => a.name.localeCompare(b.name));
-        recMission.value = missions.value[0]?.guid ?? '';
-    } catch (err) {
-        error.value = `Data Syncs could not be listed: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-        missionsLoading.value = false;
-    }
-}
-
-function viewBbox(): Bbox | undefined {
-    const map = runtime.api?.map;
-    if (!map) return undefined;
-    const b = map.getBounds();
-    const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-    return [clamp(b.getWest(), -180, 180), clamp(b.getSouth(), -90, 90), clamp(b.getEast(), -180, 180), clamp(b.getNorth(), -90, 90)];
-}
-
-async function onRecord(): Promise<void> {
+async function onPlay(): Promise<void> {
     error.value = '';
-    const start = new Date(recStart.value).getTime();
-    const end = new Date(recEnd.value).getTime();
-    if (Number.isNaN(start) || Number.isNaN(end)) {
-        error.value = 'Pick a start and an end';
+    const win = picked.value;
+    if (!win) {
+        error.value = 'Pick a date and times';
         return;
     }
-    if (end <= start) {
-        error.value = 'The end must be after the start';
+    const now = Date.now();
+    if (win.start >= now) {
+        error.value = 'That time has not happened yet';
         return;
     }
-    const mission = missions.value.find((m) => m.guid === recMission.value);
-    const bbox = recArea.value === 'view' ? viewBbox() : undefined;
+    const mission = missions.value.find((m) => m.guid === what.value);
+    saveName.value = '';
+    try {
+        await load({
+            start: win.start,
+            end: Math.min(win.end, now),
+            scope: mission ? 'mission' : 'channels',
+            mission: mission ? { guid: mission.guid, name: mission.name } : undefined,
+        });
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
+    }
+}
+
+async function onSave(): Promise<void> {
+    error.value = '';
     saving.value = true;
     try {
-        await createRecording({
-            name: recName.value.trim(),
-            start: new Date(start).toISOString(),
-            end: new Date(end).toISOString(),
-            scope: recScope.value,
-            mission: recScope.value === 'mission' && mission ? { guid: mission.guid, name: mission.name } : undefined,
-            bbox: bbox ? bbox.join(',') : undefined,
-        });
-        recName.value = '';
+        await saveCurrent(saveName.value.trim() || (state.window ? windowName(state.window.start, state.window.end) : 'Replay'));
         await refresh();
     } catch (err) {
         error.value = err instanceof Error ? err.message : String(err);
     } finally {
         saving.value = false;
     }
+}
+
+function onClose(): void {
+    stop();
+    void refresh();
 }
 
 async function onOpenRecording(r: Recording): Promise<void> {
@@ -518,8 +546,24 @@ async function onOpenRecording(r: Recording): Promise<void> {
     }
 }
 
+async function onDownloadSaved(r: Recording, ev: Event): Promise<void> {
+    const select = ev.target as HTMLSelectElement;
+    const format = select.value as '' | 'kmz' | 'csv' | 'replay';
+    select.value = '';
+    if (!format) return;
+    error.value = '';
+    downloading.value = r.id;
+    try {
+        await downloadRecording(r.id, format);
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
+    } finally {
+        downloading.value = undefined;
+    }
+}
+
 async function onRename(r: Recording): Promise<void> {
-    const name = window.prompt('New name for this recording', r.name);
+    const name = window.prompt('New name', r.name);
     if (name === null || !name.trim() || name.trim() === r.name) return;
     error.value = '';
     try {
@@ -531,7 +575,7 @@ async function onRename(r: Recording): Promise<void> {
 }
 
 async function onDelete(r: Recording): Promise<void> {
-    if (!window.confirm(`Delete the recording "${r.name}"? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete the saved replay "${r.name}"? This cannot be undone.`)) return;
     error.value = '';
     try {
         await deleteRecording(r.id);

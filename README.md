@@ -27,19 +27,21 @@ archived and unarchived traffic side by side.
 
 ## How it works
 
-- **Recordings.** Give a recording a name (for example "1234 Elm Street
-  Fire"), a start and an end date and time, and what to record:
-  - **Everything my channels see**: every report TAK Server stored for the
-    recorder's channels (all channels for a TAK Server administrator), or
-  - **One Data Sync**: only what belongs to that Data Sync.
+- **Play.** Pick a date, a From and a To time, and what to show:
+  - **Everything I can see**: every report TAK Server stored for your channels
+    (all channels for a TAK Server administrator), or
+  - **Data Sync: name**: only what belongs to that Data Sync.
 
-  Optionally limit it to the area on the map. The CloudTAK server copies the
-  window from TAK Server one hour at a time, with the recorder's own
-  certificate, into Replay's tables (compressed), so the recording stands on
-  its own and finishes with the browser closed. An end time later than now
-  keeps recording until then. Recordings are kept **14 days after their end
-  time**, then deleted automatically.
-- **Who sees a recording.** The person who made it and CloudTAK
+  Press **Play**. The browser asks TAK Server for the window one hour at a
+  time (with your own certificate) and starts playing as soon as the first
+  hour is in; the rest keeps loading underneath. Anything from the last 180
+  days (or however long your TAK Server keeps CoT) can be played this way.
+- **Save** (optional). While a replay plays, give it a name (for example
+  "1234 Elm Street Fire") and press **Save**. The CloudTAK server copies the
+  same window from TAK Server into Replay's tables (compressed), so the saved
+  replay stands on its own, even after TAK Server's retention deletes the
+  original. **Saved replays are kept until someone deletes them.**
+- **Who sees a saved replay.** The person who made it and CloudTAK
   administrators; a Data Sync recording: everyone who can open that Data Sync;
   any other recording: everyone who is in **every** channel the recorder was
   in. A recording made by a TAK Server administrator holds every channel, so
@@ -48,7 +50,7 @@ archived and unarchived traffic side by side.
 - **Features drawn in CloudTAK and never shared** are not in TAK Server.
   Replay keeps their history itself: a database trigger on CloudTAK's saved
   features writes every create, edit, delete, restore and permanent delete
-  into Replay's own table. A recording includes the recorder's own Features.
+  into Replay's own table. A replay includes your own Features.
   The trigger never blocks a save: if anything in it fails, CloudTAK saves
   normally and only the history entry is skipped.
 - **Playback happens only in the browser** of the person replaying, on
@@ -60,20 +62,22 @@ archived and unarchived traffic side by side.
 
 Open **Replay** from the CloudTAK menu.
 
-- **New recording**: name, start, end, what to record, area ("All of it" or
-  "Only inside the map on screen now": pan and zoom first), then **Save
-  recording**. It appears under **Saved recordings** with how far it has been
-  copied.
-- **Saved recordings**: **Play**, **Rename**, **Delete**. The player at the
-  bottom of the map has play/pause, step, a time slider, speed (1x to 300x)
-  and stop. In the panel you can switch categories on and off (aircraft, UAS,
-  ground units, maritime, shapes and Features, other) and set the trail
-  length.
-- **Save to a file**, named after the recording (`1234 Elm Street Fire.kmz`):
-  KMZ (Google Earth time slider, ArcGIS, ATAK), CSV (one row per update or
-  removal, UTC and local time, metric and imperial units) or a Replay file to
-  open again later. Files contain only what is loaded.
-- **Open a saved Replay file**: Replay v2 files, and v1 JSON export files (converted
+1. **Date**, **From**, **To** (a To time at or before From means the next
+   day), **Show** (Everything I can see, or one Data Sync), then **Play**.
+2. The player at the bottom of the map has play/pause, step, a time slider,
+   speed (1x to 300x) and stop. In the panel you can switch categories on and
+   off (aircraft, UAS, ground units, maritime, shapes and Features, other) and
+   set the trail length.
+3. To keep it: type a name and press **Save**. It shows under **Saved
+   replays** as "Saving..." for a moment, then can be played.
+4. **Download** while playing, or from a saved replay without playing it:
+   KMZ (Google Earth time slider, ArcGIS, ATAK), CSV (one row per update or
+   removal, UTC and local time, metric and imperial units) or a Replay file to
+   open again later, named after the replay (`1234 Elm Street Fire.kmz`).
+5. **Saved replays**: **Play**, **Download**, **Rename**, **Delete**.
+6. **Close replay** takes the replay off the map.
+
+- **Open a Replay file**: Replay v2 files, and v1 JSON export files (converted
   on the server, nothing stored). The file is only shown in that browser.
 - **Replay v1 recordings** still stored on the server (from an earlier v1
   install) are listed for CloudTAK administrators only, because v1 recorded
@@ -84,12 +88,15 @@ Open **Replay** from the CloudTAK menu.
 - **No single-channel recording.** TAK Server stores which channels each CoT
   went to, but its history API never says so and cannot be asked for one
   channel, and Replay needs no setup on your server. For one team or
-  incident, use a Data Sync and record that Data Sync. (A request to the TAK
+  incident, use a Data Sync and play or save that Data Sync. (A request to the TAK
   Server developers asks for a channel option in the history API.)
 - Only data TAK Server archived (see "What Replay can record"), going back as
   far as TAK Server keeps CoT (its retention policy).
-- A recording is at most 7 days long and may end at most 7 days from now; one
-  person can have 5 recordings filling at once.
+- One Play covers at most 24 hours and stops at 400,000 reports with a
+  warning (the browser holds it all). One person can have 5 replays saving at
+  once.
+- Saved replays take space in CloudTAK's database (compressed, roughly 3 MB
+  per 100,000 reports) until someone deletes them.
 - Unshared Features have history only from the moment Replay v2 was
   installed. That history is kept 180 days by default; an administrator can
   change it (1 to 3650 days) with `PUT /api/replay/settings`
@@ -158,14 +165,15 @@ DROP TABLE IF EXISTS replay_recording_part, replay_recording, replay_shape_histo
 Minimum CloudTAK v14.4.0, no upper limit (was v13.109.3 through v14.0.1).
 
 #### Enhancements
-- Recordings: a name, a start and an end date and time, and what to record
-  (everything the recorder's channels see, or one Data Sync), optionally one
-  map area. The CloudTAK server copies the window from TAK Server's history
-  hour by hour and keeps it 14 days after its end; an end time in the future
-  keeps recording until then. Saved recordings can be played, renamed and
-  deleted; everyone in all of a recording's channels (or with access to its
-  Data Sync) can open it.
-- Files named after the recording: KMZ (as in v1), CSV and Replay file.
+- Play any past window in three steps: date, From and To time, everything
+  you can see or one Data Sync, then Play. Playback starts as soon as the
+  first hour has loaded.
+- Save a replay under a name: the CloudTAK server copies the window from TAK
+  Server's history into Replay's tables, kept until someone deletes it.
+  Saved replays can be played, downloaded, renamed and deleted; everyone in
+  all of the saver's channels (or with access to its Data Sync) can open it.
+- Files named after the replay: KMZ (as in v1), CSV and Replay file, also
+  straight from a saved replay without playing it.
 - Records every archived feed, ADS-B included, with no setup on the server.
 - Plain CloudTAK plugin: playback from TAK Server's own history, so each user
   sees what their channels allow.

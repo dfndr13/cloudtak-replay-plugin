@@ -2,13 +2,10 @@
  * Replay file formats (pure: no CloudTAK imports, tested in plugin/test/format.test.ts).
  *  - v2 ('cloudtak-replay-v2'): what a v2 load returned (TAK history + drawn-shape
  *    history) plus its window.
- *  - v1 ('cloudtak-replay-export-v1'): Replay v1's export; converted by the server
- *    route (see files.ts), which returns `Converted`.
  */
 import type { FeatureLike, ShapeChange } from './timeline.ts';
 
 export const V2_FORMAT = 'cloudtak-replay-v2';
-export const V1_FORMAT = 'cloudtak-replay-export-v1';
 
 /** Everything needed to rebuild a timeline. */
 export type ReplayInputs = {
@@ -33,16 +30,6 @@ export type V2File = {
     removals?: Array<{ uid: string; t: string }>;
 };
 
-/** What the server's v1 conversion returns. */
-export type Converted = {
-    name: string;
-    start: string;
-    end: string;
-    tak: FeatureLike[];
-    removals: Array<{ uid: string; t: string }>;
-    skipped: number;
-};
-
 export function toV2File(inputs: ReplayInputs): V2File {
     return {
         format: V2_FORMAT,
@@ -61,21 +48,6 @@ function time(v: unknown, what: string): number {
     const t = typeof v === 'string' ? Date.parse(v) : NaN;
     if (Number.isNaN(t)) throw new Error(`This file has no valid ${what}`);
     return t;
-}
-
-export function fromConverted(c: Converted): { inputs: ReplayInputs; skipped: number } {
-    return {
-        inputs: {
-            name: c.name,
-            start: time(c.start, 'start time'),
-            end: time(c.end, 'end time'),
-            tak: c.tak,
-            shapeInitial: [],
-            shapeChanges: [],
-            removals: c.removals.map((r) => ({ uid: r.uid, t: time(r.t, 'removal time') })),
-        },
-        skipped: c.skipped,
-    };
 }
 
 /** Parse a v2 file (pure; tested in plugin/test/files.test.ts). */

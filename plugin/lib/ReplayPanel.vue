@@ -187,38 +187,7 @@
                     >
                 </label>
                 <div class='small text-muted mt-1'>
-                    A file downloaded from Replay (v2 or v1). It is only shown in this browser.
-                </div>
-            </details>
-
-            <details
-                v-if='!state.loading && status?.admin && v1Events.length'
-                class='border-top mt-3 pt-2'
-            >
-                <summary class='fw-bold small mb-2'>
-                    Old Replay v1 recordings (administrators)
-                </summary>
-                <select
-                    v-model.number='v1Selected'
-                    class='form-select form-select-sm mb-1'
-                >
-                    <option
-                        v-for='e in v1Events'
-                        :key='e.id'
-                        :value='e.id'
-                    >
-                        {{ e.name }} ({{ new Date(e.started_at).toLocaleString() }}, {{ e.rows }} rows)
-                    </option>
-                </select>
-                <button
-                    class='btn btn-sm btn-outline-primary w-100'
-                    :disabled='!v1Selected || opening'
-                    @click='onOpenV1'
-                >
-                    Open
-                </button>
-                <div class='small text-muted mt-1'>
-                    v1 recorded every channel together, so only administrators can open these.
+                    A file downloaded from Replay. It is only shown in this browser.
                 </div>
             </details>
         </template>
@@ -385,7 +354,7 @@ import {
     state, timeline, stop, redraw, show, downloadAs, load, saveCurrent, windowName,
     listRecordings, renameRecording, deleteRecording, openRecording, downloadRecording, type Recording,
 } from './store.ts';
-import { readFile, listV1, openV1, type V1Event } from './files.ts';
+import { readFile } from './files.ts';
 
 type Status = { version: string; admin: boolean; shapes: { enabled: boolean; reason?: string }; retention_days: number; recordings: boolean };
 type Mission = { name: string; guid: string };
@@ -400,8 +369,6 @@ const status = ref<Status | undefined>();
 const error = ref('');
 const exportFormat = ref<'kmz' | 'csv' | 'replay'>('kmz');
 const opening = ref(false);
-const v1Events = ref<V1Event[]>([]);
-const v1Selected = ref<number | undefined>();
 
 const missions = ref<Mission[]>([]);
 const what = ref('');
@@ -466,10 +433,6 @@ async function refresh(): Promise<void> {
 onMounted(async () => {
     try {
         status.value = await std('/api/replay/status') as Status;
-        if (status.value.admin) {
-            v1Events.value = await listV1();
-            v1Selected.value = v1Events.value[0]?.id;
-        }
     } catch (err) {
         error.value = `Replay's server part is not answering: ${err instanceof Error ? err.message : String(err)}`;
         return;
@@ -585,10 +548,6 @@ async function onDelete(r: Recording): Promise<void> {
     }
 }
 
-function opened(skipped: number): string[] {
-    return skipped ? [`${String(skipped)} row(s) could not be read and were skipped.`] : [];
-}
-
 async function onOpenFile(ev: Event): Promise<void> {
     const input = ev.target as HTMLInputElement;
     const file = input.files?.[0];
@@ -598,8 +557,7 @@ async function onOpenFile(ev: Event): Promise<void> {
     opening.value = true;
     try {
         stop();
-        const { inputs: data, skipped } = await readFile(await file.text(), file.name.replace(/\.json$/i, ''));
-        show(data, opened(skipped));
+        show(await readFile(await file.text(), file.name.replace(/\.json$/i, '')));
     } catch (err) {
         error.value = err instanceof Error ? err.message : String(err);
     } finally {
@@ -607,18 +565,4 @@ async function onOpenFile(ev: Event): Promise<void> {
     }
 }
 
-async function onOpenV1(): Promise<void> {
-    if (!v1Selected.value) return;
-    error.value = '';
-    opening.value = true;
-    try {
-        stop();
-        const { inputs: data, skipped } = await openV1(v1Selected.value);
-        show(data, opened(skipped));
-    } catch (err) {
-        error.value = err instanceof Error ? err.message : String(err);
-    } finally {
-        opening.value = false;
-    }
-}
 </script>

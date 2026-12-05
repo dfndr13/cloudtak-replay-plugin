@@ -190,7 +190,6 @@
                     A file downloaded from Replay. It is only shown in this browser.
                 </div>
             </details>
-
         </template>
 
         <template v-else>

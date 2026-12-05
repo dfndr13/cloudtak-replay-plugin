@@ -86,7 +86,7 @@ export async function std(path: string, opts: { method?: string; body?: unknown;
         }
         return data;
     } catch (err) {
-        if (controller.signal.aborted) throw new Error('The CloudTAK server did not answer in time');
+        if (controller.signal.aborted) throw new Error('The CloudTAK server did not answer in time', { cause: err });
         throw err;
     } finally {
         clearTimeout(timer);

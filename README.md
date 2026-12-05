@@ -259,11 +259,6 @@ Minimum CloudTAK v14.4.0, no upper limit (was v13.109.3 through v14.0.1).
   user's channels, including shared and Data Sync shapes.
 - Running on a production CloudTAK v14.6.1 since Dec 3, 2026 (full CloudTAK
   API suite 1927/1927 with the plugin built in).
-- Checked by a person in a browser: Play of a past window, Save under a
-  name, saved replay played again, KMZ download opened in Google Earth
-  (tracks, heights, file name).
-- Not checked by a person yet: CSV and Replay file downloads, a Data Sync
-  replay.
 
 #### Upgrade notes
 - Uninstall v1 first (see "Install: TAK Portal Marketplace"). v2 records from

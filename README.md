@@ -162,7 +162,28 @@ DROP TABLE IF EXISTS replay_recording_part, replay_recording, replay_shape_histo
 - Keep `version` in `package.json` and `plugin/package.json` equal to
   `VERSION` (TAK Portal reads the version from `package.json`).
 
+## License
+
+AGPL-3.0, like CloudTAK. See `LICENSE`.
+
 ## Changelog
+
+### v2.0.1
+
+Minimum CloudTAK v14.4.0, no upper limit (unchanged).
+
+#### Maintenance
+- License file added: AGPL-3.0, like CloudTAK (`LICENSE`, and `license` in
+  `package.json`).
+- Closed the old version-range issues (#5, #6, #7, #8, #10, #11, #12) and the
+  lint issue (#9): all fixed in v2.0.0.
+
+#### Tested
+- Version number only; no other code changed. The build check runs on push.
+
+#### Upgrade notes
+- Nothing special. Nothing changes on a running server; the version shown
+  updates at the next CloudTAK rebuild.
 
 ### v2.0.0
 

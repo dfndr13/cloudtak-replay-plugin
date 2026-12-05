@@ -1,6 +1,7 @@
 {
   "name": "cloudtak-replay-plugin",
-  "version": "2.0.0",
+  "version": "2.0.1",
+  "license": "AGPL-3.0",
   "private": true,
   "description": "CloudTAK Replay plugin: play back what was on the map (TAK Server history plus drawn-shape history). Installs through the TAK Portal CloudTAK Marketplace with its normal copy step: plugin/ is the web plugin, server/plugin-replay.ts the API route. No CloudTAK core files are changed. Keep version equal to VERSION and plugin/package.json.",
   "cloudtak": {

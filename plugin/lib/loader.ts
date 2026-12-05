@@ -11,7 +11,7 @@
  * file Replay imports, as other marketplace plugins do.
  */
 import type { PluginAPI } from '@tak-ps/cloudtak';
-import { std } from '../../../src/std.ts';
+import { std } from './host.ts';
 import { windows, type FeatureLike, type ShapeChange } from './timeline.ts';
 
 export const HOUR = 60 * 60 * 1000;

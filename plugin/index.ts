@@ -6,7 +6,8 @@ import type { App } from 'vue';
 import { h, markRaw } from 'vue';
 import type { PluginAPI, PluginInstance, MenuItemConfig } from '@tak-ps/cloudtak';
 import { IconPlayerPlay } from '@tabler/icons-vue';
-import MenuTemplate from '../../src/components/CloudTAK/util/MenuTemplate.vue';
+import MenuTemplate from './lib/vendor/MenuTemplate.vue';
+import { setHost } from './lib/host.ts';
 import ReplayPanel from './lib/ReplayPanel.vue';
 import PlayerBar from './lib/PlayerBar.vue';
 import { ReplayLayers } from './lib/layers.ts';
@@ -21,6 +22,7 @@ export default class ReplayPlugin implements PluginInstance {
 
     constructor(api: PluginAPI) {
         this.api = api;
+        setHost(api);
         // Registered once and never removed: menu.add needs its route to exist.
         this.api.routes.add({
             path: 'replay',
@@ -38,6 +40,7 @@ export default class ReplayPlugin implements PluginInstance {
     }
 
     async enable(): Promise<void> {
+        setHost(this.api);
         runtime.api = this.api;
         try {
             runtime.layers = new ReplayLayers(this.api.map);

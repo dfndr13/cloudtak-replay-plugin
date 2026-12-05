@@ -7,7 +7,7 @@ import type { PluginAPI } from '@tak-ps/cloudtak';
 import { buildTimeline, frameAt, summary, CATEGORIES, type Category, type Timeline } from './timeline.ts';
 import { loadWindow } from './loader.ts';
 import { ReplayLayers } from './layers.ts';
-import { std } from '../../../src/std.ts';
+import { std } from './host.ts';
 import { buildCsv, buildKml, buildKmz } from './export.ts';
 import { toV2File, download, fileBase, type ReplayInputs } from './files.ts';
 import type { FeatureLike, ShapeChange } from './timeline.ts';
@@ -219,19 +219,20 @@ export async function saveCurrent(name: string): Promise<Recording> {
     return rec;
 }
 
-function downloadData(tl: ReturnType<typeof buildTimeline>, data: ReplayInputs, format: 'kmz' | 'csv' | 'replay'): void {
+/** Returns where the file was saved in the iOS/Android app (undefined for a browser download). */
+async function downloadData(tl: ReturnType<typeof buildTimeline>, data: ReplayInputs, format: 'kmz' | 'csv' | 'replay'): Promise<string | undefined> {
     const base = fileBase(data.name);
-    if (format === 'kmz') download(`${base}.kmz`, buildKmz(buildKml(tl, data.name)), 'application/vnd.google-earth.kmz');
-    else if (format === 'csv') download(`${base}.csv`, buildCsv(tl), 'text/csv;charset=utf-8');
-    else download(`${base}.json`, JSON.stringify(toV2File(data)), 'application/json');
+    if (format === 'kmz') return await download(`${base}.kmz`, buildKmz(buildKml(tl, data.name)), 'application/vnd.google-earth.kmz');
+    if (format === 'csv') return await download(`${base}.csv`, buildCsv(tl), 'text/csv;charset=utf-8');
+    return await download(`${base}.json`, JSON.stringify(toV2File(data)), 'application/json');
 }
 
 /** Download what is loaded, named after it: KMZ, CSV, or a Replay file to open again later. */
-export function downloadAs(format: 'kmz' | 'csv' | 'replay'): void {
+export async function downloadAs(format: 'kmz' | 'csv' | 'replay'): Promise<string | undefined> {
     const tl = timeline.value;
     const data = inputs.value;
-    if (!tl || !data) return;
-    downloadData(tl, data, format);
+    if (!tl || !data) return undefined;
+    return await downloadData(tl, data, format);
 }
 
 /** Stop playback and take every replayed item off the map. */
@@ -342,14 +343,14 @@ export async function openRecording(id: number): Promise<void> {
 }
 
 /** Download a saved replay as a file without drawing it on the map. */
-export async function downloadRecording(id: number, format: 'kmz' | 'csv' | 'replay'): Promise<void> {
+export async function downloadRecording(id: number, format: 'kmz' | 'csv' | 'replay'): Promise<string | undefined> {
     state.cancel = false;
     const got = await fetchRecording(id);
-    if (!got) return;
+    if (!got) return undefined;
     const d = got.data;
     const tl = buildTimeline({
         start: d.start, end: d.end, tak: d.tak,
         shapeInitial: d.shapeInitial, shapeChanges: d.shapeChanges, removals: d.removals,
     });
-    downloadData(tl, d, format);
+    return await downloadData(tl, d, format);
 }

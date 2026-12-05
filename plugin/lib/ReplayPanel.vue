@@ -311,7 +311,7 @@
                 <button
                     class='btn btn-sm btn-outline-primary'
                     :disabled='state.loading'
-                    @click='downloadAs(exportFormat)'
+                    @click='onDownload'
                 >
                     Download
                 </button>
@@ -337,6 +337,12 @@
             {{ state.message }}
         </div>
         <div
+            v-if='savedTo'
+            class='alert alert-success py-1 px-2 small mt-2'
+        >
+            Saved to {{ savedTo }}
+        </div>
+        <div
             v-if='error'
             class='alert alert-danger py-1 px-2 small mt-2'
         >
@@ -348,7 +354,7 @@
 <script setup lang='ts'>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { IconPlayerPlay } from '@tabler/icons-vue';
-import { std } from '../../../src/std.ts';
+import { std } from './host.ts';
 import { CATEGORIES, type Category } from './timeline.ts';
 import {
     state, timeline, stop, redraw, show, downloadAs, load, saveCurrent, windowName,
@@ -367,6 +373,8 @@ const DAY = 24 * 60 * 60 * 1000;
 
 const status = ref<Status | undefined>();
 const error = ref('');
+/** Where the last download went in the iOS/Android app. */
+const savedTo = ref('');
 const exportFormat = ref<'kmz' | 'csv' | 'replay'>('kmz');
 const opening = ref(false);
 
@@ -509,15 +517,26 @@ async function onOpenRecording(r: Recording): Promise<void> {
     }
 }
 
+async function onDownload(): Promise<void> {
+    error.value = '';
+    savedTo.value = '';
+    try {
+        savedTo.value = await downloadAs(exportFormat.value) ?? '';
+    } catch (err) {
+        error.value = err instanceof Error ? err.message : String(err);
+    }
+}
+
 async function onDownloadSaved(r: Recording, ev: Event): Promise<void> {
     const select = ev.target as HTMLSelectElement;
     const format = select.value as '' | 'kmz' | 'csv' | 'replay';
     select.value = '';
     if (!format) return;
     error.value = '';
+    savedTo.value = '';
     downloading.value = r.id;
     try {
-        await downloadRecording(r.id, format);
+        savedTo.value = await downloadRecording(r.id, format) ?? '';
     } catch (err) {
         error.value = err instanceof Error ? err.message : String(err);
     } finally {

@@ -3,8 +3,30 @@
   "version": "2.1.0",
   "license": "AGPL-3.0",
   "private": true,
+  "type": "module",
   "description": "CloudTAK Replay plugin: play back what was on the map (TAK Server history plus drawn-shape history). Installs through the TAK Portal CloudTAK Marketplace with its normal copy step: plugin/ is the web plugin, server/plugin-replay.ts the API route. No CloudTAK core files are changed. Keep version equal to VERSION and plugin/package.json.",
   "cloudtak": {
     "minVersion": "14.4.0"
+  },
+  "cloudtakBundle": {
+    "name": "replay",
+    "description": "Play back what was on the map: units, aircraft, other tracks and shapes from TAK Server history, at any speed; save replays and download KMZ, CSV or a Replay file.",
+    "homepage": "https://github.com/dfndr13/cloudtak-replay-plugin"
+  },
+  "scripts": {
+    "build:bundle": "vite build --config vite.bundle.config.ts",
+    "bundle": "npm run build:bundle && node scripts/bundle.mjs"
+  },
+  "devDependencies": {
+    "@tabler/icons-vue": "^3.0.0",
+    "@tak-ps/node-cot": "^14.61.0",
+    "@tak-ps/vue-tabler": "^6.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "maplibre-gl": "^6.16.0",
+    "pinia": "^4.0.0",
+    "vite": "^8.0.0",
+    "vite-plugin-css-injected-by-js": "^3.5.0",
+    "vue": "^3.5.0",
+    "vue-router": "^5.0.0"
   }
 }

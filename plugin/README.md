@@ -10,8 +10,8 @@ is `api/stateless/routes/plugin-replay.ts`. No CloudTAK core file is changed.
 
 - **Load:** Replay in the menu, pick start, length (up to 24 h) and area, then
   Load replay. Play, step, seek and change speed in the player at the bottom.
-- **Download** what is loaded as KML, CSV or a Replay file; **open** Replay v2
-  and v1 files. Replayed items are never saved to the user's features.
+- **Download** what is loaded as KML, CSV or a Replay file; **open** a Replay
+  file. Replayed items are never saved to the user's features.
 
 Full documentation, install, removal and changelog:
 https://github.com/dfndr13/cloudtak-replay-plugin

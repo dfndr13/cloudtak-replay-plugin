@@ -115,7 +115,7 @@ export function buildTimeline(opts: {
     tak: FeatureLike[];
     shapeInitial?: ShapeChange[];
     shapeChanges?: ShapeChange[];
-    /** Explicit removals (Replay v1 recordings mark deleted drawn features this way). */
+    /** Explicit removals (uid gone at time t), as stored in Replay files. */
     removals?: Array<{ uid: string; t: number }>;
 }): Timeline {
     const items = new Map<string, Item>();

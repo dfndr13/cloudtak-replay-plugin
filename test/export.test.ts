@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildTimeline, type FeatureLike, type ShapeChange } from '../plugin/lib/timeline.ts';
 import { buildCsv, buildKml, buildKmz, crc32, CSV_COLUMNS } from '../plugin/lib/export.ts';
-import { toV2File, readV2, fromConverted, fileBase, V2_FORMAT } from '../plugin/lib/format.ts';
+import { toV2File, readV2, fileBase, V2_FORMAT } from '../plugin/lib/format.ts';
 
 const T = Date.parse('2026-09-12T23:00:00Z');
 const MIN = 60_000;
@@ -92,12 +92,6 @@ test('Replay file: written and read back unchanged', () => {
     assert.deepEqual(back.removals, [{ uid: 'x', t: T + MIN }]);
     assert.equal(back.shapeChanges.length, 2);
     assert.throws(() => readV2({ format: V2_FORMAT, start: 'bad' }, 'x'), /start time/);
-});
-
-test('v1 conversion result becomes timeline inputs', () => {
-    const r = fromConverted({ name: 'Old', start: iso(0), end: iso(MIN), tak: [unit(0, -97)], removals: [{ uid: 'a', t: iso(30_000) }], skipped: 2 });
-    assert.equal(r.skipped, 2);
-    assert.equal(r.inputs.removals[0].t, T + 30_000);
 });
 
 test('file names are safe', () => {

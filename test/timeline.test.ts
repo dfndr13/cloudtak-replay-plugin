@@ -32,7 +32,7 @@ function change(featureId: string, op: string, at: number, callsign = 'Drawn', i
     };
 }
 
-test('categorize follows v1 rules, plus shapes', () => {
+test('categorize: aircraft, UAS, ground, maritime, shapes', () => {
     assert.equal(categorize('a-f-A-M-H-Q', 'm-g', true), 'aircraft');
     assert.equal(categorize('a-f-A-M-H-Q', 'm-u', true), 'uas');
     assert.equal(categorize('a-f-G-U-C', 'm-g', true), 'ground');

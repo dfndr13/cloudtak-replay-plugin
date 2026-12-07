@@ -3,14 +3,15 @@
  * plus Replay's drawn-shape history. A plain plugin: no CloudTAK file is changed.
  */
 import type { App } from 'vue';
-import { h, markRaw } from 'vue';
+import { h, markRaw, watch } from 'vue';
+import type { WatchStopHandle } from 'vue';
 import type { PluginAPI, PluginInstance, MenuItemConfig } from '@tak-ps/cloudtak';
 import { IconPlayerPlay } from '@tabler/icons-vue';
 import MenuTemplate from '../../src/components/CloudTAK/util/MenuTemplate.vue';
 import ReplayPanel from './lib/ReplayPanel.vue';
 import PlayerBar from './lib/PlayerBar.vue';
 import { ReplayLayers } from './lib/layers.ts';
-import { runtime, stop } from './lib/store.ts';
+import { runtime, state, stop, timeline } from './lib/store.ts';
 
 const MENU_KEY = 'plugin-replay';
 const ROUTE_NAME = 'home-menu-replay';
@@ -18,6 +19,8 @@ const BAR_KEY = 'plugin-replay-player';
 
 export default class ReplayPlugin implements PluginInstance {
     api: PluginAPI;
+    // Watches whether a replay is on screen, to add or remove the player bar.
+    stopBarWatch?: WatchStopHandle;
 
     constructor(api: PluginAPI) {
         this.api = api;
@@ -52,10 +55,23 @@ export default class ReplayPlugin implements PluginInstance {
             description: 'Play back units, aircraft and shapes for training and after-action review',
             icon: markRaw(IconPlayerPlay) as unknown as MenuItemConfig['icon'],
         } as MenuItemConfig);
-        this.api.bottomBar.add({ key: BAR_KEY, component: markRaw(PlayerBar) });
+        // The player goes in CloudTAK's bottom-center plugin bar only while a replay is
+        // loaded. CloudTAK draws that bar whenever it holds any item, even one that shows
+        // nothing, so a permanent item left an empty black box on the map.
+        let shown = false;
+        this.stopBarWatch = watch(() => state.active && Boolean(timeline.value), (show) => {
+            if (show === shown) return;
+            shown = show;
+            try {
+                if (show) this.api.bottomBar.add({ key: BAR_KEY, component: markRaw(PlayerBar) });
+                else this.api.bottomBar.remove(BAR_KEY);
+            } catch { /* host bar not ready or already gone */ }
+        }, { immediate: true });
     }
 
     async disable(): Promise<void> {
+        this.stopBarWatch?.();
+        this.stopBarWatch = undefined;
         stop();
         try { runtime.layers?.remove(); } catch { /* map gone */ }
         runtime.layers = undefined;

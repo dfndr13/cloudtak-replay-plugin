@@ -166,6 +166,23 @@ AGPL-3.0, like CloudTAK. See `LICENSE`.
 
 ## Changelog
 
+### v2.1.1
+
+Minimum CloudTAK v14.4.0, no upper limit (unchanged).
+
+#### Bug fixes
+- No more empty black box at the bottom center of the map. Replay's player is
+  added to CloudTAK's bottom plugin bar only while a replay is loaded, and
+  removed when it stops. Before, it stayed in the bar all the time, and
+  CloudTAK drew the bar even though the player showed nothing.
+
+#### Tested
+- Plugin tests; CloudTAK v14.10.0 type check and lint of the changed file.
+  The full build check (minimum and latest CloudTAK) runs on push.
+
+#### Upgrade notes
+- Nothing special.
+
 ### v2.1.0
 
 Minimum CloudTAK v14.4.0, no upper limit (unchanged).

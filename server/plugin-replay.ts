@@ -43,7 +43,7 @@ import { authenticatedProfile } from '../../common/control/profile.js';
 import TAKServerControl from '../../common/control/takserver.js';
 import type ConfigStateless from '../config.js';
 
-const VERSION = '2.1.0';
+const VERSION = '2.1.1';
 
 /** Columns of CloudTAK's profile_features that the trigger reads. */
 const NEEDED_COLUMNS = ['id', 'username', 'properties', 'geometry', 'path', 'deleted'];

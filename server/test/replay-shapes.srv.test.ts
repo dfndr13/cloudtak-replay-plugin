@@ -51,7 +51,7 @@ async function shapes(user: string, query: Record<string, string>, expectStatus 
 
 test('status: recording is on; the reason field is for admins only', async () => {
     const body = await call('admin', '/api/replay/status') as { version: string; admin: boolean; shapes: { enabled: boolean }; retention_days: number };
-    assert.equal(body.version, '2.1.0');
+    assert.equal(body.version, '2.1.1');
     assert.equal(body.admin, true);
     assert.equal(body.shapes.enabled, true);
     assert.equal(body.retention_days, 180);

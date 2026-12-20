@@ -106,10 +106,9 @@ Open **Replay** from the CloudTAK menu.
 ## Install: TAK Portal Marketplace
 
 1. **Still on Replay v1.x? Uninstall it first** in the marketplace. That runs
-   v1's own remover, which takes its CloudTAK core patches back out. v1 is no
-   longer supported: its recordings and files cannot be opened in v2.1.0 or
-   later. Its old tables can be dropped with
-   `DROP TABLE IF EXISTS replay_cot, replay_events;`.
+   v1's own remover, which takes its CloudTAK core patches back out. v1's
+   recordings cannot be opened in v2.1.0 or later. To keep any, read
+   "Moving from Replay v1" first.
 2. Install **Replay** from the marketplace. It uses the marketplace's normal
    copy step: `plugin/` goes to `app/plugins/replay/` and
    `server/plugin-replay.ts` to `api/stateless/routes/`; CloudTAK is then
@@ -120,6 +119,40 @@ Open **Replay** from the CloudTAK menu.
 
 Any `CLOUDTAK_Server_Mode` works. TAK Server must offer its
 CoT history API (`/Marti/api/cot/sa`); tested with TAK Server 5.7.
+
+## Moving from Replay v1
+
+v2.1.0 and later cannot open v1 recordings or files exported from v1.
+Uninstalling v1 leaves its recordings in CloudTAK's database, in the
+`replay_events` and `replay_cot` tables. Choose one:
+
+- **Keep a copy:** before uninstalling v1, export each recording as KML or CSV.
+  Those files open in Google Earth or a spreadsheet, not in Replay v2.
+- **Keep playing them in Replay:** convert them with v2.0.1, as below.
+- **Not needed:** after uninstalling v1, drop the tables. This deletes the
+  recordings for good:
+
+  ```sql
+  DROP TABLE IF EXISTS replay_cot, replay_events;
+  ```
+
+To convert them, you need CloudTAK v14.4.0 or later and a CloudTAK
+administrator account. It also works after v1 is uninstalled, as long as the
+two tables are still there.
+
+1. Uninstall Replay (v1 or v2) in the marketplace. The tables stay.
+2. Install v2.0.1 by hand from the
+   [v2.0.1 tag](https://github.com/dfndr13/cloudtak-replay-plugin/tree/v2.0.1)
+   (see "Install by hand").
+3. In the Replay panel, open each recording under "Old Replay v1 recordings
+   (administrators)" and download it as a Replay file. Files exported from v1
+   in the CloudTAK format can be opened and downloaded again the same way.
+4. Remove v2.0.1 (see "Remove") and install the current version from the
+   marketplace. It opens those Replay files.
+5. Check the files, then drop the two tables with the command above.
+
+A recording with more than 200,000 rows cannot be converted: export it from v1
+as KML or CSV instead.
 
 ## Install by hand
 
@@ -201,7 +234,8 @@ Minimum CloudTAK v14.4.0, no upper limit (unchanged).
 #### Upgrade notes
 - Anyone still on v1: uninstall it first (see "Install: TAK Portal
   Marketplace"). v1's `replay_events` and `replay_cot` tables are no longer
-  read; they can be dropped.
+  read. To keep those recordings, see "Moving from Replay v1" before dropping
+  the tables.
 
 ### v2.0.1
 

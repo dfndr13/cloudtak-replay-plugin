@@ -187,7 +187,7 @@
                     >
                 </label>
                 <div class='small text-muted mt-1'>
-                    A file downloaded from Replay. It is only shown in this browser.
+                    A file downloaded from Replay (v2 or v1). It is only shown in this browser.
                 </div>
             </details>
         </template>
@@ -548,6 +548,10 @@ async function onDelete(r: Recording): Promise<void> {
     }
 }
 
+function opened(skipped: number): string[] {
+    return skipped ? [`${String(skipped)} row(s) could not be read and were skipped.`] : [];
+}
+
 async function onOpenFile(ev: Event): Promise<void> {
     const input = ev.target as HTMLInputElement;
     const file = input.files?.[0];
@@ -557,7 +561,8 @@ async function onOpenFile(ev: Event): Promise<void> {
     opening.value = true;
     try {
         stop();
-        show(await readFile(await file.text(), file.name.replace(/\.json$/i, '')));
+        const { inputs: data, skipped } = await readFile(await file.text(), file.name.replace(/\.json$/i, ''));
+        show(data, opened(skipped));
     } catch (err) {
         error.value = err instanceof Error ? err.message : String(err);
     } finally {

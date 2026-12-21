@@ -289,7 +289,7 @@ export async function deleteRecording(id: number): Promise<void> {
     await std(`/api/replay/recordings/${String(id)}`, { method: 'DELETE' });
 }
 
-type Part = { kind: string; tak?: FeatureLike[]; initial?: ShapeChange[]; changes?: ShapeChange[] };
+type Part = { kind: string; tak?: FeatureLike[]; initial?: ShapeChange[]; changes?: ShapeChange[]; removals?: Array<{ uid: string; t: string }> };
 
 /** Fetch a saved replay's parts (one hour at a time) without drawing it. */
 async function fetchRecording(id: number): Promise<{ data: ReplayInputs; warnings: string[] } | undefined> {
@@ -301,6 +301,7 @@ async function fetchRecording(id: number): Promise<{ data: ReplayInputs; warning
     const tak: FeatureLike[] = [];
     let shapeInitial: ShapeChange[] = [];
     let shapeChanges: ShapeChange[] = [];
+    const removals: Array<{ uid: string; t: number }> = [];
     for (let i = 0; i < list.parts.length; i++) {
         if (state.cancel) return undefined;
         state.progress = { done: i, total: list.parts.length, reports: tak.length };
@@ -308,6 +309,12 @@ async function fetchRecording(id: number): Promise<{ data: ReplayInputs; warning
         if (part.kind === 'shapes') {
             shapeInitial = part.initial ?? [];
             shapeChanges = part.changes ?? [];
+        } else if (part.kind === 'removals') {
+            // Items removed during a recording imported from Replay v1.
+            for (const r of part.removals ?? []) {
+                const t = Date.parse(r.t);
+                if (!Number.isNaN(t)) removals.push({ uid: r.uid, t });
+            }
         } else {
             for (const f of part.tak ?? []) tak.push(f);
         }
@@ -316,7 +323,7 @@ async function fetchRecording(id: number): Promise<{ data: ReplayInputs; warning
     const end = rec.status === 'ready' ? Date.parse(rec.end) : Math.max(start + 1000, Date.parse(rec.done_until));
     const warnings: string[] = [];
     if (rec.status === 'failed') warnings.push(`This replay could not be saved completely: ${rec.error ?? 'unknown error'}`);
-    return { data: { name: rec.name, start, end, tak, shapeInitial, shapeChanges, removals: [] }, warnings };
+    return { data: { name: rec.name, start, end, tak, shapeInitial, shapeChanges, removals }, warnings };
 }
 
 /** Play a saved replay. */

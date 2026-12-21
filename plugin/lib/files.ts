@@ -1,13 +1,17 @@
 /**
- * Opening and saving Replay files in the browser. Opening a file only draws it in
+ * Opening and saving Replay files in the browser. v2 files are read here; v1 export
+ * files are converted by Replay's server route (/api/replay/v1/convert, nothing stored)
+ * because the CoT parser is server-side code. (v1 recordings stored on the server are
+ * imported into saved replays by the server itself.) Opening a file only draws it in
  * this browser.
  */
-import { V2_FORMAT, readV2, type ReplayInputs } from './format.ts';
+import { std } from '../../../src/std.ts';
+import { V1_FORMAT, V2_FORMAT, readV2, fromConverted, type Converted, type ReplayInputs } from './format.ts';
 
 export { fileBase, toV2File, type ReplayInputs } from './format.ts';
 
-/** Read a Replay file. */
-export async function readFile(text: string, fallbackName: string): Promise<ReplayInputs> {
+/** Read a Replay file (v2, or a v1 export). */
+export async function readFile(text: string, fallbackName: string): Promise<{ inputs: ReplayInputs; skipped: number }> {
     let data: unknown;
     try {
         data = JSON.parse(text);
@@ -17,7 +21,11 @@ export async function readFile(text: string, fallbackName: string): Promise<Repl
     if (!data || typeof data !== 'object') throw new Error('This is not a Replay file');
     const d = data as Record<string, unknown>;
 
-    if (d.format === V2_FORMAT) return readV2(d, fallbackName);
+    if (d.format === V2_FORMAT) return { inputs: readV2(d, fallbackName), skipped: 0 };
+    if (d.format === V1_FORMAT) {
+        const converted = await std('/api/replay/v1/convert', { method: 'POST', body: d }) as Converted;
+        return fromConverted(converted);
+    }
     throw new Error('Unknown Replay file format');
 }
 

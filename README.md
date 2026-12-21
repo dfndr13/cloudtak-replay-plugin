@@ -106,9 +106,9 @@ Open **Replay** from the CloudTAK menu.
 ## Install: TAK Portal Marketplace
 
 1. **Still on Replay v1.x? Uninstall it first** in the marketplace. That runs
-   v1's own remover, which takes its CloudTAK core patches back out. v1's
-   recordings cannot be opened in v2.1.0 or later. To keep any, read
-   "Moving from Replay v1" first.
+   v1's own remover, which takes its CloudTAK core patches back out. Its
+   recordings stay in the database and are copied into saved replays (see
+   "Moving from Replay v1").
 2. Install **Replay** from the marketplace. It uses the marketplace's normal
    copy step: `plugin/` goes to `app/plugins/replay/` and
    `server/plugin-replay.ts` to `api/stateless/routes/`; CloudTAK is then
@@ -122,37 +122,27 @@ CoT history API (`/Marti/api/cot/sa`); tested with TAK Server 5.7.
 
 ## Moving from Replay v1
 
-v2.1.0 and later cannot open v1 recordings or files exported from v1.
-Uninstalling v1 leaves its recordings in CloudTAK's database, in the
-`replay_events` and `replay_cot` tables. Choose one:
+Replay copies v1's recordings for you. When CloudTAK starts with Replay
+v2.2.0 or later, it finds the recordings v1 left in CloudTAK's database
+(v1's uninstall keeps its `replay_events` and `replay_cot` tables) and copies
+each one, once, into the saved replays list as "<name> (Replay v1)".
 
-- **Keep a copy:** before uninstalling v1, export each recording as KML or CSV.
-  Those files open in Google Earth or a spreadsheet, not in Replay v2.
-- **Keep playing them in Replay:** convert them with v2.0.1, as below.
-- **Not needed:** after uninstalling v1, drop the tables. This deletes the
-  recordings for good:
+- Only CloudTAK administrators (and TAK Server administrators) see the
+  copies: v1 recorded every channel together.
+- Administrators can play, download, rename and delete them like any saved
+  replay. A deleted copy is not copied again.
+- A recording that cannot be read shows in the list as failed, with the
+  reason. Empty recordings are skipped. The CloudTAK API log has a line for
+  each recording copied.
+- The v1 tables are only read, never changed. Once the copies look right, an
+  administrator can drop them:
 
   ```sql
   DROP TABLE IF EXISTS replay_cot, replay_events;
   ```
 
-To convert them, you need CloudTAK v14.4.0 or later and a CloudTAK
-administrator account. It also works after v1 is uninstalled, as long as the
-two tables are still there.
-
-1. Uninstall Replay (v1 or v2) in the marketplace. The tables stay.
-2. Install v2.0.1 by hand from the
-   [v2.0.1 tag](https://github.com/dfndr13/cloudtak-replay-plugin/tree/v2.0.1)
-   (see "Install by hand").
-3. In the Replay panel, open each recording under "Old Replay v1 recordings
-   (administrators)" and download it as a Replay file. Files exported from v1
-   in the CloudTAK format can be opened and downloaded again the same way.
-4. Remove v2.0.1 (see "Remove") and install the current version from the
-   marketplace. It opens those Replay files.
-5. Check the files, then drop the two tables with the command above.
-
-A recording with more than 200,000 rows cannot be converted: export it from v1
-as KML or CSV instead.
+Files exported from v1 (the CloudTAK file format) open with **Open a file** in
+the Replay panel, as before.
 
 ## Install by hand
 
@@ -199,6 +189,29 @@ AGPL-3.0, like CloudTAK. See `LICENSE`.
 
 ## Changelog
 
+### v2.2.0
+
+Minimum CloudTAK v14.4.0, no upper limit (unchanged).
+
+#### Enhancements
+- Replay v1 recordings are copied into the saved replays list
+  automatically when CloudTAK starts, named "<name> (Replay v1)", for
+  CloudTAK and TAK Server administrators only (#13). Each is copied once,
+  an hour per part like any saved replay; items removed during a v1
+  recording disappear at the right moment. The v1 tables are only read.
+- Files exported from Replay v1 open again with **Open a file** (removed in
+  v2.1.0).
+
+#### Tested
+- Build check (minimum and latest CloudTAK): lint, type checks, build, plugin
+  tests, and server tests, including copying made-up v1 recordings (two
+  hours, an unreadable row, a removed item, an empty and an unreadable
+  recording), running the copy twice, and who can see the copies.
+
+#### Upgrade notes
+- Nothing to do. On a server that still has v1's tables, the recordings
+  appear under saved replays for administrators after the update.
+
 ### v2.1.1
 
 Minimum CloudTAK v14.4.0, no upper limit (unchanged).
@@ -234,8 +247,8 @@ Minimum CloudTAK v14.4.0, no upper limit (unchanged).
 #### Upgrade notes
 - Anyone still on v1: uninstall it first (see "Install: TAK Portal
   Marketplace"). v1's `replay_events` and `replay_cot` tables are no longer
-  read. To keep those recordings, see "Moving from Replay v1" before dropping
-  the tables.
+  read. (v2.2.0 copies those recordings into saved replays again: see
+  "Moving from Replay v1".)
 
 ### v2.0.1
 

@@ -30,6 +30,13 @@
  * on, so a viewer must have them all). A recording made by a TAK administrator holds
  * every channel, so only TAK administrators see it.
  *
+ * Replay v1: recordings that Replay v1 left in its own tables (replay_events, replay_cot)
+ * are copied once into saved recordings at startup, an hour per part like any other
+ * recording, named "<name> (Replay v1)". v1 recorded every channel together, so they
+ * belong to no user and only administrators see them. The v1 tables are only read, never
+ * changed; replay_v1_import remembers what was copied, so a deleted import stays deleted.
+ * Files exported from v1 are converted on request (/replay/v1/convert, nothing stored).
+ *
  * One self-contained file on purpose: CloudTAK loads every file in
  * api/stateless/routes/ as a router, so helpers live in here.
  */
@@ -38,12 +45,13 @@ import { Type, type Static } from '@sinclair/typebox';
 import { sql } from 'drizzle-orm';
 import Schema from '@openaddresses/batch-schema';
 import Err from '@openaddresses/batch-error';
+import { CoTParser } from '@tak-ps/node-cot';
 import Auth from '../../common/auth.js';
 import { authenticatedProfile } from '../../common/control/profile.js';
 import TAKServerControl from '../../common/control/takserver.js';
 import type ConfigStateless from '../config.js';
 
-const VERSION = '2.1.1';
+const VERSION = '2.2.0';
 
 /** Columns of CloudTAK's profile_features that the trigger reads. */
 const NEEDED_COLUMNS = ['id', 'username', 'properties', 'geometry', 'path', 'deleted'];
@@ -117,6 +125,19 @@ const SETUP_RECORDINGS = [
         PRIMARY KEY (recording, seq)
     )`,
 ];
+
+/** Owner of recordings imported from Replay v1: no real user, so only administrators see them. */
+export const V1_OWNER = 'replay-v1';
+/** v1 rows read per database query while importing. */
+const V1_BATCH = 5000;
+/** Most rows one v1 file conversion takes (the whole file is sent in one request). */
+const V1_MAX_ROWS = 200_000;
+
+const SETUP_V1_IMPORT = sql`CREATE TABLE IF NOT EXISTS replay_v1_import (
+    event_id     INTEGER     PRIMARY KEY,
+    recording    BIGINT      REFERENCES replay_recording (id) ON DELETE SET NULL,
+    imported_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+)`;
 
 // <capture-sql>
 const SETUP_TABLES = [
@@ -331,6 +352,64 @@ export function featureUid(f: { id?: unknown; properties?: Record<string, unknow
     return typeof p === 'string' && p ? p : undefined;
 }
 // </pure-helpers>
+
+/** A Replay v1 row: raw CoT, when it was recorded, and 'removed' for a deleted drawn feature. */
+type V1Row = { uid: string; recorded_at: string; cot_xml: string; kind?: string };
+
+type V1Feature = { id: string; properties: Record<string, unknown>; geometry: unknown };
+
+type Converted = {
+    name: string;
+    start: string;
+    end: string;
+    tak: V1Feature[];
+    removals: Array<{ uid: string; t: string }>;
+    skipped: number;
+};
+
+/**
+ * One Replay v1 row as the v2 player draws it. The CoT is placed at the time it was
+ * recorded (v1's playback clock) and keeps its own stale period. Undefined = unreadable.
+ */
+async function v1Item(row: V1Row): Promise<{ t: number; feature?: V1Feature; removal?: { uid: string; t: string } } | undefined> {
+    const t = Date.parse(String(row.recorded_at));
+    if (Number.isNaN(t) || typeof row.uid !== 'string') return undefined;
+    const at = new Date(t).toISOString();
+    if (row.kind === 'removed') return { t, removal: { uid: row.uid, t: at } };
+    try {
+        const feat = await CoTParser.to_geojson(CoTParser.from_xml(String(row.cot_xml)));
+        const p: Record<string, unknown> = { ...(feat.properties as Record<string, unknown>) };
+        const cotTime = typeof p.time === 'string' ? Date.parse(p.time) : NaN;
+        const cotStale = typeof p.stale === 'string' ? Date.parse(p.stale) : NaN;
+        const staleMs = !Number.isNaN(cotTime) && !Number.isNaN(cotStale) && cotStale > cotTime ? cotStale - cotTime : 5 * 60_000;
+        p.time = at;
+        p.start = at;
+        p.stale = new Date(t + staleMs).toISOString();
+        return { t, feature: { id: row.uid, properties: p, geometry: feat.geometry } };
+    } catch {
+        return undefined;
+    }
+}
+
+/** Replay v1 rows (a v1 export file) to what the v2 player draws. Unreadable rows are skipped and counted. */
+export async function convertV1(name: string, input: V1Row[]): Promise<Converted> {
+    if (input.length > V1_MAX_ROWS) throw new Err(400, null, `A recording may have at most ${String(V1_MAX_ROWS)} rows`);
+    const out: Converted = { name, start: '', end: '', tak: [], removals: [], skipped: 0 };
+    let start = Infinity;
+    let end = -Infinity;
+    for (const row of input) {
+        const item = await v1Item(row);
+        if (!item) { out.skipped++; continue; }
+        start = Math.min(start, item.t);
+        end = Math.max(end, item.t);
+        if (item.removal) out.removals.push(item.removal);
+        if (item.feature) out.tak.push(item.feature);
+    }
+    if (!Number.isFinite(start)) throw new Err(400, null, 'This recording is empty');
+    out.start = new Date(start).toISOString();
+    out.end = new Date(Math.max(end, start + 1000)).toISOString();
+    return out;
+}
 
 /** Most drawn-shape changes one load returns. */
 const MAX_SHAPE_ROWS = 200_000;
@@ -626,6 +705,160 @@ export async function runRecorder(config: ConfigStateless): Promise<void> {
     }
 }
 
+/** Name of a recording imported from Replay v1 (at most 120 characters, like any recording). */
+export function v1Name(name: string): string {
+    const suffix = ' (Replay v1)';
+    return `${name.trim().slice(0, 120 - suffix.length) || 'Recording'}${suffix}`;
+}
+
+type V1Batch = { id: string } & V1Row;
+
+/**
+ * Copy one v1 recording into a saved recording, an hour per part (one more part holds the
+ * items removed during it). Runs in one transaction, so a failure leaves nothing behind.
+ * Returns undefined when another API process already copied it.
+ */
+async function importOneV1(config: ConfigStateless, ev: { id: number; name: string }): Promise<{ recording: number; events: number; skipped: number } | undefined> {
+    return await config.pg.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('cloudtak-replay-v1-import'))`);
+        const done = await tx.execute(sql`SELECT 1 FROM replay_v1_import WHERE event_id = ${ev.id}`) as unknown as unknown[];
+        if (done.length) return undefined;
+
+        const created = await tx.execute(sql`
+            INSERT INTO replay_recording (name, owner, start_at, end_at, scope, channels, all_channels, status, done_until)
+            VALUES (${v1Name(ev.name)}, ${V1_OWNER}, now(), now(), 'channels', '{}', true, 'ready', now())
+            RETURNING id::int AS id
+        `) as unknown as Array<{ id: number }>;
+        const recording = created[0].id;
+
+        let seq = 0;
+        let events = 0;
+        let bytes = 0;
+        let skipped = 0;
+        let first = Infinity;
+        let last = -Infinity;
+        let hour: number | undefined;
+        let feats: V1Feature[] = [];
+        const removals: Array<{ uid: string; t: string }> = [];
+
+        const addPart = async (kind: string, partStart: number | null, n: number, body: unknown): Promise<void> => {
+            const data = gzipSync(Buffer.from(JSON.stringify(body)));
+            seq++;
+            bytes += data.length;
+            await tx.execute(sql`
+                INSERT INTO replay_recording_part (recording, seq, kind, part_start, events, data)
+                VALUES (${recording}, ${seq}, ${kind}, ${partStart === null ? null : new Date(partStart).toISOString()}::timestamptz, ${n}, ${data})
+            `);
+        };
+        const flush = async (): Promise<void> => {
+            if (hour !== undefined && feats.length) {
+                await addPart('tak', hour, feats.length, feats);
+                events += feats.length;
+            }
+            feats = [];
+        };
+
+        let after: { t: string; id: string } | undefined;
+        for (;;) {
+            const batch = await tx.execute(sql`
+                SELECT id::text AS id, uid, recorded_at::text AS recorded_at, cot_xml, kind
+                FROM replay_cot
+                WHERE event = ${ev.id}
+                  ${after === undefined ? sql`` : sql`AND (recorded_at, id) > (${after.t}::timestamptz, ${after.id}::bigint)`}
+                ORDER BY recorded_at, id
+                LIMIT ${V1_BATCH}
+            `) as unknown as V1Batch[];
+            for (const row of batch) {
+                const item = await v1Item(row);
+                if (!item) { skipped++; continue; }
+                first = Math.min(first, item.t);
+                last = Math.max(last, item.t);
+                if (item.removal) removals.push(item.removal);
+                if (!item.feature) continue;
+                const h = Math.floor(item.t / CHUNK_MS) * CHUNK_MS;
+                if (h !== hour) {
+                    await flush();
+                    hour = h;
+                }
+                feats.push(item.feature);
+            }
+            if (batch.length < V1_BATCH) break;
+            const end = batch[batch.length - 1];
+            after = { t: end.recorded_at, id: end.id };
+        }
+        await flush();
+        if (removals.length) await addPart('removals', null, removals.length, removals);
+
+        if (Number.isFinite(first)) {
+            const end = new Date(Math.max(last, first + 1000)).toISOString();
+            await tx.execute(sql`
+                UPDATE replay_recording
+                SET start_at = ${new Date(first).toISOString()}::timestamptz, end_at = ${end}::timestamptz,
+                    done_until = ${end}::timestamptz, events = ${events}, bytes = ${bytes}
+                WHERE id = ${recording}
+            `);
+        } else if (skipped) {
+            await tx.execute(sql`
+                UPDATE replay_recording
+                SET status = 'failed', error = ${`None of its ${String(skipped)} rows could be read`}
+                WHERE id = ${recording}
+            `);
+        } else {
+            // An empty v1 recording: nothing to keep, nothing to show.
+            await tx.execute(sql`DELETE FROM replay_recording WHERE id = ${recording}`);
+            await tx.execute(sql`INSERT INTO replay_v1_import (event_id, recording) VALUES (${ev.id}, NULL)`);
+            return { recording: 0, events: 0, skipped: 0 };
+        }
+        await tx.execute(sql`INSERT INTO replay_v1_import (event_id, recording) VALUES (${ev.id}, ${recording})`);
+        return { recording, events, skipped };
+    });
+}
+
+/**
+ * Copy every Replay v1 recording not copied yet into saved recordings. Does nothing when
+ * the v1 tables are not there. A recording that cannot be copied shows as a failed saved
+ * recording with the reason, and is not tried again.
+ */
+export async function importV1(config: ConfigStateless): Promise<{ imported: number; failed: number }> {
+    const found = await rows<{ ok: boolean }>(config, sql`SELECT to_regclass('replay_events') IS NOT NULL AND to_regclass('replay_cot') IS NOT NULL AS ok`);
+    if (!found[0]?.ok) return { imported: 0, failed: 0 };
+    await config.pg.execute(SETUP_V1_IMPORT);
+    const todo = await rows<{ id: number; name: string }>(config, sql`
+        SELECT e.id::int AS id, e.name FROM replay_events e
+        WHERE NOT EXISTS (SELECT 1 FROM replay_v1_import i WHERE i.event_id = e.id)
+        ORDER BY e.id
+    `);
+    let imported = 0;
+    let failed = 0;
+    for (const ev of todo) {
+        try {
+            const res = await importOneV1(config, ev);
+            if (!res) continue;
+            if (!res.recording) {
+                console.log(`ok - [replay] Replay v1 recording "${ev.name}" is empty: nothing copied`);
+                continue;
+            }
+            imported++;
+            if (!res.events) console.error(`error - [replay] Replay v1 recording "${ev.name}": none of its ${String(res.skipped)} row(s) could be read (listed as failed in saved replays)`);
+            else console.log(`ok - [replay] Replay v1 recording "${ev.name}" copied to saved replays: ${String(res.events)} report(s)${res.skipped ? `, ${String(res.skipped)} unreadable row(s) skipped` : ''}`);
+        } catch (err) {
+            failed++;
+            const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+            console.error(`error - [replay] Replay v1 recording "${ev.name}" could not be copied:`, message);
+            await config.pg.transaction(async (tx) => {
+                const made = await tx.execute(sql`
+                    INSERT INTO replay_recording (name, owner, start_at, end_at, scope, channels, all_channels, status, done_until, error)
+                    VALUES (${v1Name(ev.name)}, ${V1_OWNER}, now(), now(), 'channels', '{}', true, 'failed', now(),
+                            ${`Could not be copied from Replay v1: ${message}`})
+                    RETURNING id::int AS id
+                `) as unknown as Array<{ id: number }>;
+                await tx.execute(sql`INSERT INTO replay_v1_import (event_id, recording) VALUES (${ev.id}, ${made[0].id}) ON CONFLICT (event_id) DO NOTHING`);
+            });
+        }
+    }
+    return { imported, failed };
+}
+
 async function getRecording(config: ConfigStateless, id: number): Promise<RecordingRow> {
     const found = await rows<RecordingRow>(config, sql`SELECT ${RECORDING_COLS} FROM replay_recording WHERE id = ${id}`);
     if (!found.length) throw new Err(404, null, 'Recording not found');
@@ -716,6 +949,11 @@ export default async function router(schema: Schema, config: ConfigStateless) {
             });
         }, RECORDER_EVERY_MS);
         recorder.unref();
+
+        // In the background: a large v1 recording must not hold up CloudTAK's start.
+        importV1(config).catch((err: unknown) => {
+            console.error('error - [replay] Replay v1 import failed:', err instanceof Error ? err.message : String(err));
+        });
     }
 
     await schema.get('/replay/status', {
@@ -814,6 +1052,40 @@ export default async function router(schema: Schema, config: ConfigStateless) {
                 changes,
                 next: more ? changes[changes.length - 1].id : undefined,
             });
+        } catch (err) {
+            Err.respond(err, res);
+        }
+    });
+
+    // A v1 export file opened in the browser: converted and returned, nothing stored.
+    // Whoever holds the file already has its contents.
+    await schema.post('/replay/v1/convert', {
+        name: 'Convert Replay v1 File',
+        group: 'Replay',
+        description: 'Convert a Replay v1 export file for the v2 player; nothing is stored',
+        body: Type.Object({
+            format: Type.Literal('cloudtak-replay-export-v1'),
+            event: Type.Object({ name: Type.String() }, { additionalProperties: true }),
+            cots: Type.Array(Type.Object({
+                uid: Type.String(),
+                recorded_at: Type.String(),
+                cot_xml: Type.String(),
+                kind: Type.Optional(Type.String()),
+            }, { additionalProperties: true })),
+        }),
+        res: Type.Object({
+            name: Type.String(),
+            start: Type.String(),
+            end: Type.String(),
+            tak: Type.Array(Type.Object({ id: Type.String(), properties: Type.Record(Type.String(), Type.Unknown()), geometry: Type.Unknown() })),
+            removals: Type.Array(Type.Object({ uid: Type.String(), t: Type.String() })),
+            skipped: Type.Integer(),
+        }),
+        security: Auth.security({ token: true }),
+    }, async (req, res) => {
+        try {
+            await Auth.as_user(config, req);
+            res.json(await convertV1(req.body.event.name, req.body.cots));
         } catch (err) {
             Err.respond(err, res);
         }
@@ -1006,13 +1278,14 @@ export default async function router(schema: Schema, config: ConfigStateless) {
     await schema.get('/replay/recordings/:id/parts/:seq', {
         name: 'Replay Recording Part',
         group: 'Replay',
-        description: 'One stored part: TAK Server reports for an hour, or the recorder\'s Features',
+        description: 'One stored part: TAK Server reports for an hour, the recorder\'s Features, or (Replay v1 imports) items removed',
         params: Type.Object({ id: Type.Integer(), seq: Type.Integer() }),
         res: Type.Object({
             kind: Type.String(),
             tak: Type.Optional(Type.Array(Type.Unknown())),
             initial: Type.Optional(Type.Array(ShapeChange)),
             changes: Type.Optional(Type.Array(ShapeChange)),
+            removals: Type.Optional(Type.Array(Type.Object({ uid: Type.String(), t: Type.String() }))),
         }),
         security: Auth.security({ token: true }),
     }, async (req, res) => {
@@ -1029,6 +1302,8 @@ export default async function router(schema: Schema, config: ConfigStateless) {
             if (part[0].kind === 'shapes') {
                 const s = body as { initial: ShapeRow[]; changes: ShapeRow[] };
                 res.json({ kind: 'shapes', initial: s.initial, changes: s.changes });
+            } else if (part[0].kind === 'removals') {
+                res.json({ kind: 'removals', removals: body as Array<{ uid: string; t: string }> });
             } else {
                 res.json({ kind: 'tak', tak: body as unknown[] });
             }
